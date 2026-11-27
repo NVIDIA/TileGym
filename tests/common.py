@@ -1106,7 +1106,10 @@ def benchmark(
         )
     if mode == "auto" and setup_fn is not None:
         setup_fn()
-    if mode == "backward" or (mode == "auto" and any_output_requires_grad(fn)):
+    requires_grad = None
+    if mode == "auto" and requires_grad is None:
+        requires_grad = any_output_requires_grad(fn)
+    if mode == "backward" or (mode == "auto" and requires_grad):
         gc.collect()
         state = {}
 
