@@ -364,6 +364,7 @@ def _early_config_prune(configs, named_args, **kwargs):
     {
         "EVEN_M": lambda args: args["S_qo"] % args["BLOCK_M"] == 0,
         "EVEN_N": lambda args: args["S_kv"] % args["BLOCK_N"] == 0,
+        "PREFIX_ZERO": lambda args: args["S_kv"] == args["S_qo"],
     }
 )
 # `seed` is deliberately NOT specialized: it only feeds tl.rand() under
@@ -407,6 +408,7 @@ def _prefill_fmha(
     dtype: tl.constexpr,
     warp_specialize: tl.constexpr,
     S_KV_TUNE_KEY,
+    PREFIX_ZERO: tl.constexpr = False,
 ):
     if isinstance(Q, tl.tensor_descriptor):
         dtype = Q.type.block_type.element_ty
@@ -424,7 +426,7 @@ def _prefill_fmha(
 
     q_len_val = tl.load(Q_lens + batch_idx) if Q_LEN_MASK else S_qo
     kv_len_val = tl.load(KV_lens + batch_idx) if KV_LEN_MASK else S_kv
-    prefix_kvlen = kv_len_val - q_len_val
+    prefix_kvlen = 0 if (PREFIX_ZERO and not Q_LEN_MASK and not KV_LEN_MASK) else kv_len_val - q_len_val
     if pid_x * BLOCK_M < q_len_val:
         # init offset
         offs_m = pid_x * BLOCK_M + tl.arange(0, BLOCK_M)
