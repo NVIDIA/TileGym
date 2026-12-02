@@ -66,6 +66,9 @@ def is_autotune_disabled() -> bool:
         return False
 
     disable_flag = disable_flag.strip().lower()
+    # Empty means unset, so TILEGYM_DISABLE_AUTOTUNE="" keeps autotune enabled.
+    if not disable_flag:
+        return False
     if disable_flag in _DISABLE_AUTOTUNE_TRUE_VALUES:
         return True
     if disable_flag in _DISABLE_AUTOTUNE_FALSE_VALUES:
