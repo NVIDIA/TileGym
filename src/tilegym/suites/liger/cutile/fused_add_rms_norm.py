@@ -30,7 +30,7 @@ Backward kernel: persistent (one block per SM), strided row loop, single pass pe
   After the row loop, write dW_partial[sm_id, :] ONCE.
 
 dW_partial shape: (sm_count, n_cols) — much smaller than (n_rows, n_cols).
-Host reduces: dW = dW_partial.sum(dim=0).
+_dw_reduce_ct then sums dW_partial over its rows into dW.
 
 All intermediate computations are in float32 for numerical stability.
 Output is cast back to the original dtype.
@@ -232,21 +232,22 @@ def _bwd_autotune_configs():
 _bwd_tune_cache: dict = {}
 
 
-def _autotune_bwd_kernel(
-    base_kernel, n_rows, n_cols, sm_count, device, cache_key, stream, args_fn_for_blocks, BLOCK_SIZE
-):
+def _autotune_bwd_kernel(base_kernel, n_rows, n_cols, sm_count, cache_key, stream, args_fn_for_blocks, W):
     """Pick blocks_per_sm for the 1-chunk backward path via exhaustive_search.
 
     ``args_fn_for_blocks(n_blocks)`` returns the full kernel-arg tuple (real dY/dS_out/
     dX/S/W/RSTD buffers, a freshly-allocated dW_partial sized for n_blocks, and the
-    scalar constants) for a given block count. Returns a cached (blocks_per_sm,
-    tuned_kernel) tuple; the kernel is hint-specialized once here so the hot backward
-    path never re-runs replace_hints (which perturbs the launch).
+    scalar constants) for a given block count. More blocks speed up the main kernel
+    but grow dW_partial, so each candidate is scored by main-kernel plus dW-reduction
+    time. Returns a cached (blocks_per_sm, tuned_kernel) tuple; the kernel is
+    hint-specialized once here so the hot backward path never re-runs replace_hints
+    (which perturbs the launch).
     """
     if cache_key in _bwd_tune_cache:
         return _bwd_tune_cache[cache_key]
 
     kernel = base_kernel.replace_hints(num_worker_warps=_BWD_1CHUNK_NWW)
+    dW = torch.empty(n_cols, dtype=W.dtype, device=W.device)
 
     def _grid_fn(cfg):
         n_blocks = min(sm_count * cfg.blocks_per_sm, n_rows)
@@ -256,15 +257,25 @@ def _autotune_bwd_kernel(
         n_blocks = min(sm_count * cfg.blocks_per_sm, n_rows)
         return args_fn_for_blocks(n_blocks)
 
-    result = exhaustive_search(
-        list(_bwd_autotune_configs()),
+    configs = list(_bwd_autotune_configs())
+    main_result = exhaustive_search(configs, stream, _grid_fn, kernel, _args_fn, quiet=True)
+    reduce_result = exhaustive_search(
+        configs,
         stream,
-        _grid_fn,
-        kernel,
-        _args_fn,
+        lambda cfg: _dw_reduce_grid(n_cols, _DW_REDUCE_TILES_1CHUNK),
+        _dw_reduce_ct,
+        lambda cfg: _dw_reduce_args(
+            torch.empty(_grid_fn(cfg)[0], n_cols, dtype=torch.float32, device=dW.device),
+            dW,
+            _DW_REDUCE_TILES_1CHUNK,
+        ),
         quiet=True,
     )
-    best = result.best.config
+    reduce_us = {m.config.blocks_per_sm: m.mean_us for m in reduce_result.successes}
+    best = min(
+        (m for m in main_result.successes if m.config.blocks_per_sm in reduce_us),
+        key=lambda m: m.mean_us + reduce_us[m.config.blocks_per_sm],
+    ).config
     tuned = (best.blocks_per_sm, kernel)
     _bwd_tune_cache[cache_key] = tuned
     return tuned
@@ -278,7 +289,7 @@ def _fused_add_rms_norm_bwd_persistent_ct(
     S,  # (n_rows, n_cols) saved residual S = X + R from forward
     W,  # (n_cols,) RMSNorm weight
     RSTD,  # (n_rows,) cached rstd from forward
-    dW_partial,  # (sm_count, n_cols) per-SM dW, host reduces with sum(dim=0)
+    dW_partial,  # (sm_count, n_cols) per-SM dW, summed into dW by _dw_reduce_ct
     n_cols: ct.Constant[int],
     offset: ct.Constant[float],
     num_iters: ct.Constant[int],
@@ -375,7 +386,7 @@ def _fused_add_rms_norm_bwd_persistent_2c_ct(
     S,  # (n_rows, n_cols) saved residual S = X + R from forward
     W,  # (n_cols,) RMSNorm weight
     RSTD,  # (n_rows,) cached rstd from forward
-    dW_partial,  # (sm_count, n_cols) per-SM dW, host reduces with sum(dim=0)
+    dW_partial,  # (sm_count, n_cols) per-SM dW, summed into dW by _dw_reduce_ct
     n_cols: ct.Constant[int],
     offset: ct.Constant[float],
     num_iters: ct.Constant[int],
@@ -511,11 +522,46 @@ def _fused_add_rms_norm_bwd_persistent_2c_ct(
     ct.scatter(dW_partial, (sm_id, col_idx_hi), dW_acc_hi, check_bounds=True)
 
 
+# (ROWS, TILE_N) of _dw_reduce_ct per backward path.
+_DW_REDUCE_TILES_1CHUNK = (64, 32)
+_DW_REDUCE_TILES_2CHUNK = (32, 128)
+
+
+@ct.kernel
+def _dw_reduce_ct(
+    dW_partial,  # (n_partial, n_cols) float32 per-block dW from the backward kernel
+    dW,  # (n_cols,) output in W.dtype
+    n_partial: ct.Constant[int],
+    ROWS: ct.Constant[int],
+    TILE_N: ct.Constant[int],
+):
+    """dW = dW_partial.sum(dim=0): one block per TILE_N columns, fp32 accumulation."""
+    bid = ct.bid(0)
+    acc = ct.full((ROWS, TILE_N), 0.0, dtype=ct.float32)
+    for i in range(ct.cdiv(n_partial, ROWS)):
+        acc = ct.add(acc, ct.load(dW_partial, index=(i, bid), shape=(ROWS, TILE_N), padding_mode=ct.PaddingMode.ZERO))
+    ct.store(dW, index=(bid,), tile=ct.astype(ct.sum(acc, 0), dW.dtype))
+
+
 # Large-shape 2-chunk path keeps its fixed nww=8 launch (already qualifies). The
 # 1-chunk small-shape path selects num_worker_warps per shape via _autotune_bwd_kernel.
 _fused_add_rms_norm_bwd_persistent_2c_ct_nww8 = _fused_add_rms_norm_bwd_persistent_2c_ct.replace_hints(
     num_worker_warps=8
 )
+
+
+def _dw_reduce_grid(n_cols, tiles):
+    return (math.ceil(n_cols / tiles[1]), 1, 1)
+
+
+def _dw_reduce_args(dW_partial, dW, tiles):
+    return (dW_partial, dW, int(dW_partial.shape[0]), *tiles)
+
+
+def _reduce_dw(stream, dW_partial, W, tiles):
+    dW = torch.empty(dW_partial.shape[1], dtype=W.dtype, device=W.device)
+    ct.launch(stream, _dw_reduce_grid(dW.shape[0], tiles), _dw_reduce_ct, _dw_reduce_args(dW_partial, dW, tiles))
+    return dW
 
 
 def _fused_add_rms_norm_forward_ct(X, R, W, eps, offset, casting_mode):
@@ -614,7 +660,7 @@ def _fused_add_rms_norm_backward_ct(dY, dS_out, S, W, RSTD, offset, casting_mode
             ),
         )
         dX = dX.view(*shape)
-        dW = dW_partial.sum(dim=0).to(W.dtype)
+        dW = _reduce_dw(stream, dW_partial, W, _DW_REDUCE_TILES_2CHUNK)
         return dX, dX, dW  # dR == dX (gradient flows equally to X and R)
 
     # Small-shape 1-chunk path: at small n_cols the one-block-per-SM grid leaves the
@@ -671,17 +717,16 @@ def _fused_add_rms_norm_backward_ct(dY, dS_out, S, W, RSTD, offset, casting_mode
         n_rows,
         n_cols,
         sm_count,
-        W.device,
         cache_key,
         stream,
         _args_fn_for_blocks,
-        BLOCK_SIZE,
+        W_c,
     )
 
     n_blocks = min(sm_count * blocks_per_sm, n_rows)
     dW_partial = torch.empty(n_blocks, n_cols, dtype=torch.float32, device=W.device)
     _launch(tuned_kernel, n_blocks, dW_partial)
-    dW = dW_partial.sum(dim=0).to(W.dtype)
+    dW = _reduce_dw(stream, dW_partial, W, _DW_REDUCE_TILES_1CHUNK)
 
     dX = dX.view(*shape)
     return dX, dX, dW  # dR == dX (gradient flows equally to X and R)
