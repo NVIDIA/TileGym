@@ -85,6 +85,8 @@ class Test_Liger_FusedAddRMSNorm(common.PyTestCase):
             ((4, 256), torch.bfloat16),
             ((9, 7, 41), torch.float32),
             ((2, 128, 512), torch.float32),
+            ((2048, 1000), torch.float32),  # many dW partial rows, ragged last column tile
+            ((300, 4100), torch.float32),  # 2-chunk backward path, ragged last column tile
         ],
     )
     @pytest.mark.parametrize("offset", [0.0, 1.0])
