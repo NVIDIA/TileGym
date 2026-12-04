@@ -289,7 +289,7 @@ class Test_LayerNormBackward(common.PyTestCase):
 
     @pytest.mark.parametrize("requires_grad_wb", [False, True])
     @pytest.mark.parametrize("backend", _backends)
-    def test_dx_only(self, requires_grad_wb, backend):
+    def test_op_backward_dx_only(self, requires_grad_wb, backend):
         if tilegym.is_backend_available(backend):
             tilegym.set_backend(backend)
         else:
