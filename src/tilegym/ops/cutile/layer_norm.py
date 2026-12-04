@@ -432,6 +432,12 @@ def _layer_norm_bwd_long_rows_dx_kernel(
         ct.store(dx, index=(row, col_tile), tile=ct.astype(dxt, dx.dtype), allow_tma=False)
 
 
+# replace_hints returns a new kernel object, so the experimental marker is re-applied.
+_layer_norm_bwd_long_rows_dx_kernel_occ2 = experimental_kernel(
+    _layer_norm_bwd_long_rows_dx_kernel.replace_hints(occupancy=2)
+)
+
+
 @experimental_kernel
 @ct.kernel
 def _layer_norm_bwd_long_rows_dwdb_kernel(
@@ -603,18 +609,33 @@ def _layer_norm_bwd_dwdb_kernel(
 
 # Backward tile settings. The default is the safe one, measured on A100 (sm_80): one
 # row per tile and small tiles, since multi-row tiles compile and run very badly there.
-# Bigger tiles are only used on GPUs they were measured on (B200 sm_100, RTX 5090 sm_120).
+# Bigger tiles are only used on GPUs they were measured on: B300 (sm_103, used for
+# all datacenter Blackwell, sm_10x) and RTX 5090 (sm_120, used for sm_12x).
 _BWD_CFG_DEFAULT = {
     "rows_max_tile_n": 4096,  # longer rows use the long-rows kernels
     "rows_tile_elems": 1,  # TILE_M = max(1, rows_tile_elems // TILE_N) -> one row per tile
     "rows_grid_per_sm": 2,
     "long_dx_block_c": 2048,
     "long_dx_block_c_wide": 1024,  # rows wider than 12288
+    "long_dx_occupancy2": False,
     "long_dwdb_tile": (16, 512),
     "long_dwdb_splits_per_sm": 4,
     "ncw_dx_tile_elems": 1024,
     "ncw_dwdb_block_c": 16,
     "ncw_dwdb_splits_per_sm": 4,
+}
+_BWD_CFG_BLACKWELL_DC = {
+    "rows_max_tile_n": 8192,
+    "rows_tile_elems": 4096,
+    "rows_grid_per_sm": 1,
+    "long_dx_block_c": 2048,
+    "long_dx_block_c_wide": 1024,
+    "long_dx_occupancy2": True,
+    "long_dwdb_tile": (8, 1024),
+    "long_dwdb_splits_per_sm": 2,
+    "ncw_dx_tile_elems": 4096,
+    "ncw_dwdb_block_c": 32,
+    "ncw_dwdb_splits_per_sm": 2,
 }
 _BWD_CFG_BLACKWELL = {
     "rows_max_tile_n": 8192,
@@ -622,14 +643,13 @@ _BWD_CFG_BLACKWELL = {
     "rows_grid_per_sm": 1,
     "long_dx_block_c": 4096,
     "long_dx_block_c_wide": 4096,
+    "long_dx_occupancy2": False,
     "long_dwdb_tile": (32, 256),
     "long_dwdb_splits_per_sm": 4,
     "ncw_dx_tile_elems": 4096,
     "ncw_dwdb_block_c": 32,
     "ncw_dwdb_splits_per_sm": 2,
 }
-
-
 _bwd_device_info = {}  # device index -> (config, number of SMs)
 
 
@@ -637,7 +657,12 @@ def _bwd_config(device_index):
     info = _bwd_device_info.get(device_index)
     if info is None:
         props = torch.cuda.get_device_properties(device_index)
-        cfg = _BWD_CFG_BLACKWELL if props.major in (10, 12) else _BWD_CFG_DEFAULT
+        if props.major == 10:
+            cfg = _BWD_CFG_BLACKWELL_DC
+        elif props.major == 12:
+            cfg = _BWD_CFG_BLACKWELL
+        else:
+            cfg = _BWD_CFG_DEFAULT
         info = (cfg, props.multi_processor_count)
         _bwd_device_info[device_index] = info
     return info
@@ -841,10 +866,14 @@ class _LayerNorm(torch.autograd.Function):
             )
         elif W == 1:
             # long rows: chunked dx kernel, then a separate dw/db kernel
+            if cfg["long_dx_occupancy2"]:
+                long_dx_kernel = _layer_norm_bwd_long_rows_dx_kernel_occ2
+            else:
+                long_dx_kernel = _layer_norm_bwd_long_rows_dx_kernel
             ct.launch(
                 stream,
                 (N,),
-                _layer_norm_bwd_long_rows_dx_kernel,
+                long_dx_kernel,
                 (
                     dx_squashed.view(N, C),
                     dy_squashed.view(N, C),

@@ -301,7 +301,7 @@ class Test_LayerNormBackward(common.PyTestCase):
         ],
         ids=lambda x: str(x),
     )
-    @pytest.mark.parametrize("cfg_name", ["_BWD_CFG_DEFAULT", "_BWD_CFG_BLACKWELL"])
+    @pytest.mark.parametrize("cfg_name", ["_BWD_CFG_DEFAULT", "_BWD_CFG_BLACKWELL_DC", "_BWD_CFG_BLACKWELL"])
     @pytest.mark.parametrize("backend", _backends)
     def test_op_backward_all_configs(self, shape, start_dim, end_dim, weight_shift, cfg_name, backend, monkeypatch):
         # run both tile configs on whatever GPU this is, not only the one picked for it
