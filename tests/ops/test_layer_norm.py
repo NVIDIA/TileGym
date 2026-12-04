@@ -308,7 +308,8 @@ class Test_LayerNormBackward(common.PyTestCase):
         from tilegym.ops.cutile import layer_norm as ln
 
         cfg = getattr(ln, cfg_name)
-        monkeypatch.setattr(ln, "_bwd_config", lambda device: cfg)
+        original = ln._bwd_config
+        monkeypatch.setattr(ln, "_bwd_config", lambda device_index: (cfg, original(device_index)[1]))
         self.test_op_backward(shape, start_dim, end_dim, weight_shift, torch.bfloat16, backend)
 
     @pytest.mark.parametrize("requires_grad_wb", [False, True])

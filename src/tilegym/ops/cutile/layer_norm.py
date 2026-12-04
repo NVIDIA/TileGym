@@ -608,7 +608,8 @@ _BWD_CFG_DEFAULT = {
     "rows_max_tile_n": 4096,  # longer rows use the long-rows kernels
     "rows_tile_elems": 1,  # TILE_M = max(1, rows_tile_elems // TILE_N) -> one row per tile
     "rows_grid_per_sm": 2,
-    "long_dx_block_c": 1024,
+    "long_dx_block_c": 2048,
+    "long_dx_block_c_wide": 1024,  # rows wider than 12288
     "long_dwdb_tile": (16, 512),
     "long_dwdb_splits_per_sm": 4,
     "ncw_dx_tile_elems": 1024,
@@ -620,6 +621,7 @@ _BWD_CFG_BLACKWELL = {
     "rows_tile_elems": 4096,
     "rows_grid_per_sm": 1,
     "long_dx_block_c": 4096,
+    "long_dx_block_c_wide": 4096,
     "long_dwdb_tile": (32, 256),
     "long_dwdb_splits_per_sm": 4,
     "ncw_dx_tile_elems": 4096,
@@ -628,11 +630,17 @@ _BWD_CFG_BLACKWELL = {
 }
 
 
-def _bwd_config(device):
-    major, _ = torch.cuda.get_device_capability(device)
-    if major in (10, 12):
-        return _BWD_CFG_BLACKWELL
-    return _BWD_CFG_DEFAULT
+_bwd_device_info = {}  # device index -> (config, number of SMs)
+
+
+def _bwd_config(device_index):
+    info = _bwd_device_info.get(device_index)
+    if info is None:
+        props = torch.cuda.get_device_properties(device_index)
+        cfg = _BWD_CFG_BLACKWELL if props.major in (10, 12) else _BWD_CFG_DEFAULT
+        info = (cfg, props.multi_processor_count)
+        _bwd_device_info[device_index] = info
+    return info
 
 
 def _squash_axis(x, start_dim, end_dim):
@@ -798,12 +806,11 @@ class _LayerNorm(torch.autograd.Function):
         dy = dy.contiguous()
         dx = torch.empty_like(x)
         x_squashed = _squash_axis(x, start_dim, end_dim)
-        dy_squashed = _squash_axis(dy, start_dim, end_dim)
-        dx_squashed = _squash_axis(dx, start_dim, end_dim)
         N, C, W = x_squashed.shape
+        dy_squashed = dy.view(N, C, W)
+        dx_squashed = dx.view(N, C, W)
         w_flat = weight.reshape(-1)
-        cfg = _bwd_config(x.device)
-        num_sms = torch.cuda.get_device_properties(x.device).multi_processor_count
+        cfg, num_sms = _bwd_config(x.get_device())
         stream = torch.cuda.current_stream()
         need_dwdb = ctx.needs_input_grad[3] or ctx.needs_input_grad[4]
 
@@ -812,8 +819,7 @@ class _LayerNorm(torch.autograd.Function):
             TILE_N = next_power_of_2(C)
             TILE_M = max(1, cfg["rows_tile_elems"] // TILE_N)
             grid = (min(cfg["rows_grid_per_sm"] * num_sms, (N + TILE_M - 1) // TILE_M),)
-            dw = torch.zeros((TILE_N,), dtype=torch.float32, device=x.device)
-            db = torch.zeros((TILE_N,), dtype=torch.float32, device=x.device)
+            dwdb = torch.zeros((2, TILE_N), dtype=torch.float32, device=x.device)
             ct.launch(
                 stream,
                 grid,
@@ -825,8 +831,8 @@ class _LayerNorm(torch.autograd.Function):
                     w_flat,
                     mean.view(N),
                     rstd.view(N),
-                    dw,
-                    db,
+                    dwdb[0],
+                    dwdb[1],
                     C,
                     weight_shift,
                     TILE_M,
@@ -848,13 +854,12 @@ class _LayerNorm(torch.autograd.Function):
                     rstd.view(N),
                     C,
                     weight_shift,
-                    cfg["long_dx_block_c"],
+                    cfg["long_dx_block_c"] if C <= 12288 else cfg["long_dx_block_c_wide"],
                 ),
             )
             TILE_M, TILE_N = cfg["long_dwdb_tile"]
             num_c_tiles = (C + TILE_N - 1) // TILE_N
-            dw = torch.zeros((num_c_tiles * TILE_N,), dtype=torch.float32, device=x.device)
-            db = torch.zeros((num_c_tiles * TILE_N,), dtype=torch.float32, device=x.device)
+            dwdb = torch.zeros((2, num_c_tiles * TILE_N), dtype=torch.float32, device=x.device)
             if need_dwdb:
                 num_row_tiles = (N + TILE_M - 1) // TILE_M
                 num_splits = max(1, min(num_row_tiles, (cfg["long_dwdb_splits_per_sm"] * num_sms) // num_c_tiles))
@@ -867,8 +872,8 @@ class _LayerNorm(torch.autograd.Function):
                         x_squashed.view(N, C),
                         mean.view(N),
                         rstd.view(N),
-                        dw,
-                        db,
+                        dwdb[0],
+                        dwdb[1],
                         TILE_M,
                         TILE_N,
                     ),
@@ -897,8 +902,7 @@ class _LayerNorm(torch.autograd.Function):
 
             BLOCK_SIZE_C = min(next_power_of_2(C), cfg["ncw_dwdb_block_c"])
             num_c_tiles = (C + BLOCK_SIZE_C - 1) // BLOCK_SIZE_C
-            dw = torch.zeros((num_c_tiles * BLOCK_SIZE_C,), dtype=torch.float32, device=x.device)
-            db = torch.zeros((num_c_tiles * BLOCK_SIZE_C,), dtype=torch.float32, device=x.device)
+            dwdb = torch.zeros((2, num_c_tiles * BLOCK_SIZE_C), dtype=torch.float32, device=x.device)
             if need_dwdb:
                 num_splits = max(1, min(N, (cfg["ncw_dwdb_splits_per_sm"] * num_sms) // num_c_tiles))
                 ct.launch(
@@ -910,16 +914,17 @@ class _LayerNorm(torch.autograd.Function):
                         x_squashed,
                         mean,
                         rstd,
-                        dw,
-                        db,
+                        dwdb[0],
+                        dwdb[1],
                         W,
                         BLOCK_SIZE_C,
                         BLOCK_SIZE_W,
                     ),
                 )
 
-        dw = dw[:C].to(weight.dtype).view(weight.shape)
-        db = db[:C].to(bias.dtype).view(bias.shape)
+        dwdb = dwdb[:, :C].to(weight.dtype)
+        dw = dwdb[0].view(weight.shape)
+        db = dwdb[1].view(bias.shape).to(bias.dtype)
         return dx, None, None, dw, db, None, None
 
 
