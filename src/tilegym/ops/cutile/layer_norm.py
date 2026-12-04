@@ -816,7 +816,9 @@ class _LayerNorm(torch.autograd.Function):
                 )
         elif W == 1:
             TILE_N = next_power_of_2(C)
-            TILE_M = max(1, 4096 // TILE_N)
+            # Keep TILE_M * TILE_N <= 2048. Bigger multi-row tiles (e.g. 2 x 2048) take
+            # minutes to compile for sm_80 with tileiras 13.2, for no speed gain.
+            TILE_M = max(1, 2048 // TILE_N)
             grid = (min(num_sms, (N + TILE_M - 1) // TILE_M),)
             dw = torch.zeros((TILE_N,), dtype=torch.float32, device=x.device)
             db = torch.zeros((TILE_N,), dtype=torch.float32, device=x.device)
