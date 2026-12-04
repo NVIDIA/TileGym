@@ -20,6 +20,8 @@ is numerically tuned for bf16), so inputs here are bf16; the naive ref runs in
 fp32.
 """
 
+import importlib
+
 import pytest
 import torch
 import torch.nn.functional as F
@@ -320,6 +322,53 @@ class Test_FLA_LinearAttentionGdnChunk(common.PyTestCase):
         )
 
         assert rms_ratio(o_out, o_ref) < 2e-2
+
+    @pytest.mark.parametrize("case", ["dense", "partial", "fp32", "varlen"])
+    @pytest.mark.parametrize("backend", _BACKENDS)
+    def test_op_fwd_intra_a_upper_triangle_written_by_kernel(self, case, backend, monkeypatch):
+        """A's zero upper triangle is a kernel output contract, not a host zero-fill.
+
+        Every floating torch.empty is NaN-filled during the call, so any A entry a
+        kernel leaves unwritten shows up as NaN instead of a lucky zero.
+        """
+        self._prep(backend)
+        fwd_intra = importlib.import_module(
+            f"tilegym.suites.fla.{backend}.linear_attention_gdn_chunk"
+        ).chunk_gated_delta_rule_fwd_intra
+        torch.manual_seed(0)
+        BT, H, K, V = 64, 2, 64, 64
+        dtype = torch.float32 if case == "fp32" else torch.bfloat16
+        cu_seqlens = None
+        if case == "varlen":
+            lengths = [40, 88, 17]
+            B, T = 1, sum(lengths)
+            cu_seqlens = torch.tensor([0, 40, 128, 145], device="cuda", dtype=torch.long)
+            pos = torch.cat([torch.arange(ln, device="cuda") % BT for ln in lengths])
+        else:
+            B, T = 2, 96 if case == "partial" else 128
+            pos = torch.arange(T, device="cuda") % BT
+        k = F.normalize(torch.randn(B, T, H, K, device="cuda"), p=2, dim=-1).to(dtype)
+        v = torch.randn(B, T, H, V, device="cuda").to(dtype)
+        beta = torch.rand(B, T, H, device="cuda").to(dtype)
+        g = (-0.05 * (pos + 1).float())[None, :, None].expand(B, T, H).contiguous()
+
+        orig_empty = torch.empty
+
+        def nan_empty(*args, **kwargs):
+            t = orig_empty(*args, **kwargs)
+            if t.is_floating_point():
+                t.fill_(float("nan"))
+            return t
+
+        monkeypatch.setattr(torch, "empty", nan_empty)
+        w, u, A = fwd_intra(k=k, v=v, g=g, beta=beta, cu_seqlens=cu_seqlens, chunk_size=BT)
+        torch.cuda.synchronize()
+        monkeypatch.undo()
+
+        for name, t in (("w", w), ("u", u), ("A", A)):
+            assert not torch.isnan(t).any(), f"{name} has unwritten (NaN) entries"
+        upper = torch.arange(BT, device="cuda")[None, :] > pos[:, None]  # [T, BT]
+        assert (A.float().abs() * upper[None, :, None, :]).sum().item() == 0.0, "A upper triangle is not zero"
 
     # (B, T, H, K, V) for the state-carry tests.
     STATE_SHAPES = [
