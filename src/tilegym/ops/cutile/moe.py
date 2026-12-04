@@ -3,6 +3,7 @@
 # SPDX-License-Identifier: MIT
 
 import math
+from types import SimpleNamespace
 from typing import Any
 from typing import Dict
 from typing import List
@@ -10,15 +11,17 @@ from typing import Optional
 
 import cuda.tile as ct
 import torch
+from cuda.tile.tune import exhaustive_search
 
+from tilegym.autotune import is_autotune_disabled
 from tilegym.backend import register_impl
 from tilegym.logger import get_logger
-
-from .utils import cached_replace_hints
+from tilegym.ops.cutile.utils import cached_replace_hints
+from tilegym.ops.cutile.utils import next_power_of_2
 
 logger = get_logger(__name__)
 
-_MOE_FIRST_CALL_HINTS_BY_ARCH = {(8, 0): dict(num_worker_warps=8)}
+_moe_tune_cache = {}
 
 
 @ct.kernel
@@ -134,6 +137,17 @@ def _fused_moe_kernel(
         )
 
 
+def _moe_autotune_configs(config: Dict[str, Any], tune_k: bool):
+    # TILE_SIZE_M is fixed by moe_align_block_size; FP8 block-quant pins N/K to block_shape.
+    for tile_k in dict.fromkeys([config["TILE_SIZE_K"], 32] if tune_k else [config["TILE_SIZE_K"]]):
+        for num_worker_warps in [None, 8]:
+            yield SimpleNamespace(TILE_SIZE_K=tile_k, num_worker_warps=num_worker_warps)
+
+
+def _moe_hints(cfg) -> Dict[str, Any]:
+    return {} if cfg.num_worker_warps is None else {"num_worker_warps": cfg.num_worker_warps}
+
+
 @register_impl("invoke_fused_moe_kernel", backend="cutile")
 def invoke_fused_moe_kernel(
     A: torch.Tensor,
@@ -157,7 +171,6 @@ def invoke_fused_moe_kernel(
     assert topk_weights.stride(1) == 1
     assert sorted_token_ids.stride(0) == 1
     padded_size = 0  # only uses when using fp8
-    num_warps = config.get("num_warps")
     grid = (
         math.ceil(sorted_token_ids.shape[0] / config["TILE_SIZE_M"]) * math.ceil(B.shape[1] / config["TILE_SIZE_N"]),
     )
@@ -180,16 +193,8 @@ def invoke_fused_moe_kernel(
     # TILE_SIZE_N > N silently overwrite the next row.
     C = C.view(-1, C.shape[2])
 
-    kernel = _fused_moe_kernel
-    arch_hints = _MOE_FIRST_CALL_HINTS_BY_ARCH.get(torch.cuda.get_device_capability(A.device))
-    if arch_hints and not mul_routed_weight and num_warps == 8:
-        kernel = cached_replace_hints(kernel, **arch_hints)
-
-    ct.launch(
-        torch.cuda.current_stream(),
-        grid,
-        kernel,
-        (
+    def args_fn(cfg):
+        return (
             A,
             B,
             C,
@@ -207,11 +212,44 @@ def invoke_fused_moe_kernel(
             group_k,  # group_k
             config["TILE_SIZE_M"],  # TILE_SIZE_M
             config["TILE_SIZE_N"],  # TILE_SIZE_N
-            config["TILE_SIZE_K"],  # TILE_SIZE_K
+            cfg.TILE_SIZE_K,  # TILE_SIZE_K
             config["GROUP_SIZE_M"],  # GROUP_SIZE_M
             int(mul_routed_weight),  # MUL_ROUTED_WEIGHT (convert bool to int)
             top_k,  # top_k
             int(use_fp8_w8a8),  # use_fp8_w8a8 (convert bool to int)
             int(use_int8_w8a16),  # use_int8_w8a16 (convert bool to int)
-        ),
+        )
+
+    stream = torch.cuda.current_stream()
+    configs = list(_moe_autotune_configs(config, tune_k=block_shape is None))
+    if is_autotune_disabled():
+        cfg = configs[0]
+        ct.launch(stream, grid, _fused_moe_kernel, args_fn(cfg))
+        return
+
+    # Bucket the routed-token count into power-of-two regimes; EM follows from it.
+    cache_key = (
+        str(A.device),
+        A.dtype,
+        tuple(B.shape),
+        next_power_of_2(topk_ids.numel()),
+        top_k,
+        mul_routed_weight,
+        use_fp8_w8a8,
+        use_int8_w8a16,
+        tuple(block_shape) if block_shape is not None else None,
+        tuple(config.values()),
     )
+    if cache_key not in _moe_tune_cache:
+        if torch.cuda.is_current_stream_capturing():
+            ct.launch(stream, grid, _fused_moe_kernel, args_fn(configs[0]))
+            return
+        result = exhaustive_search(configs, stream, lambda cfg: grid, _fused_moe_kernel, args_fn, _moe_hints)
+        best_cfg = result.best.config
+        hints = _moe_hints(best_cfg)
+        _moe_tune_cache[cache_key] = (
+            best_cfg,
+            cached_replace_hints(_fused_moe_kernel, **hints) if hints else _fused_moe_kernel,
+        )
+    best_cfg, tuned_kernel = _moe_tune_cache[cache_key]
+    ct.launch(stream, grid, tuned_kernel, args_fn(best_cfg))
