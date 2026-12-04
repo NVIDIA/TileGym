@@ -88,7 +88,7 @@ def _cfg(plot_name, x_vals, backends, **args):
     [
         _cfg(
             f"layer-norm-backward-M4096-{str(dtype).split('.')[-1]}-GBps",
-            [2**i for i in range(9, 15)],
+            [512, 1024, 2048, 4096, 8192, 12288, 16384],
             ["cutile", "liger_cutile", "pytorch"],
             M=4096,
             dtype=dtype,

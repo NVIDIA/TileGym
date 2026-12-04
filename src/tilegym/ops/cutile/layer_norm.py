@@ -376,6 +376,107 @@ def _layer_norm_bwd_rows_kernel(
 
 @experimental_kernel
 @ct.kernel
+def _layer_norm_bwd_long_rows_dx_kernel(
+    dx,  # (N, C)
+    dy,  # (N, C)
+    x,  # (N, C)
+    weight,  # (C,)
+    mean,  # (N,)
+    rstd,  # (N,)
+    C: ct.Constant[int],
+    WEIGHT_SHIFT: ct.Constant[float],
+    BLOCK_SIZE_C: ct.Constant[int],
+):
+    """
+    Grid(N,)
+    dx for W == 1 when a row is too long to keep in one tile. One block per row,
+    first loop over C chunks gets the two row sums, second loop writes dx.
+    """
+    row = ct.bid(0)
+    inv_c = 1.0 / C
+    mu = ct.reshape(ct.load(mean, index=(row,), shape=(1,)), (1, 1))
+    r = ct.reshape(ct.load(rstd, index=(row,), shape=(1,)), (1, 1))
+
+    _c1 = ct.zeros((1, BLOCK_SIZE_C), dtype=ct.float32)
+    _c2 = ct.zeros((1, BLOCK_SIZE_C), dtype=ct.float32)
+    for col_start in range(0, C, BLOCK_SIZE_C):
+        col_tile = col_start // BLOCK_SIZE_C
+        xt = ct.astype(
+            ct.load(x, index=(row, col_tile), shape=(1, BLOCK_SIZE_C), padding_mode=ct.PaddingMode.ZERO), ct.float32
+        )
+        dyt = ct.astype(
+            ct.load(dy, index=(row, col_tile), shape=(1, BLOCK_SIZE_C), padding_mode=ct.PaddingMode.ZERO), ct.float32
+        )
+        wt = ct.load(weight, index=(col_tile,), shape=(BLOCK_SIZE_C,), padding_mode=ct.PaddingMode.ZERO)
+        wt = ct.reshape(ct.astype(wt, ct.float32), (1, BLOCK_SIZE_C)) + WEIGHT_SHIFT
+        xhat = (xt - mu) * r
+        wdy = dyt * wt
+        _c1 = _c1 + xhat * wdy
+        _c2 = _c2 + wdy
+
+    c1 = ct.sum(_c1, axis=1, keepdims=True) * inv_c
+    c2 = ct.sum(_c2, axis=1, keepdims=True) * inv_c
+
+    for col_start in range(0, C, BLOCK_SIZE_C):
+        col_tile = col_start // BLOCK_SIZE_C
+        xt = ct.astype(
+            ct.load(x, index=(row, col_tile), shape=(1, BLOCK_SIZE_C), padding_mode=ct.PaddingMode.ZERO), ct.float32
+        )
+        dyt = ct.astype(
+            ct.load(dy, index=(row, col_tile), shape=(1, BLOCK_SIZE_C), padding_mode=ct.PaddingMode.ZERO), ct.float32
+        )
+        wt = ct.load(weight, index=(col_tile,), shape=(BLOCK_SIZE_C,), padding_mode=ct.PaddingMode.ZERO)
+        wt = ct.reshape(ct.astype(wt, ct.float32), (1, BLOCK_SIZE_C)) + WEIGHT_SHIFT
+        xhat = (xt - mu) * r
+        dxt = (dyt * wt - xhat * c1 - c2) * r
+        ct.store(dx, index=(row, col_tile), tile=ct.astype(dxt, dx.dtype), allow_tma=False)
+
+
+@experimental_kernel
+@ct.kernel
+def _layer_norm_bwd_long_rows_dwdb_kernel(
+    dy,  # (N, C)
+    x,  # (N, C)
+    mean,  # (N,)
+    rstd,  # (N,)
+    dw,  # (num C tiles * TILE_N,) fp32, zero filled
+    db,  # (num C tiles * TILE_N,) fp32, zero filled
+    TILE_M: ct.Constant[int],
+    TILE_N: ct.Constant[int],
+):
+    """
+    Grid(C // TILE_N, num_splits)
+    dw / db for W == 1 with long rows. Each block owns one column tile and a strided
+    subset of the row tiles, sums dy * x_hat and dy, then atomically adds the totals.
+    """
+    ctile = ct.bid(0)
+    split = ct.bid(1)
+    num_splits = ct.num_blocks(1)
+    M = x.shape[0]
+    upper = (M + TILE_M - 1) // TILE_M
+
+    acc_dw = ct.zeros((TILE_M, TILE_N), dtype=ct.float32)
+    acc_db = ct.zeros((TILE_M, TILE_N), dtype=ct.float32)
+    for i in range(split, upper, num_splits):
+        xt = ct.astype(
+            ct.load(x, index=(i, ctile), shape=(TILE_M, TILE_N), padding_mode=ct.PaddingMode.ZERO), ct.float32
+        )
+        dyt = ct.astype(
+            ct.load(dy, index=(i, ctile), shape=(TILE_M, TILE_N), padding_mode=ct.PaddingMode.ZERO), ct.float32
+        )
+        mu = ct.reshape(ct.load(mean, index=(i,), shape=(TILE_M,), padding_mode=ct.PaddingMode.ZERO), (TILE_M, 1))
+        r = ct.reshape(ct.load(rstd, index=(i,), shape=(TILE_M,), padding_mode=ct.PaddingMode.ZERO), (TILE_M, 1))
+        xhat = (xt - mu) * r
+        acc_dw = acc_dw + dyt * xhat
+        acc_db = acc_db + dyt
+
+    offsets = ctile * TILE_N + ct.arange(TILE_N, dtype=ct.int32)
+    ct.atomic_add(dw, offsets, ct.sum(acc_dw, axis=0), check_bounds=False, memory_order=ct.MemoryOrder.RELAXED)
+    ct.atomic_add(db, offsets, ct.sum(acc_db, axis=0), check_bounds=False, memory_order=ct.MemoryOrder.RELAXED)
+
+
+@experimental_kernel
+@ct.kernel
 def _layer_norm_bwd_dx_kernel(
     dx,  # (N, C, W)
     dy,  # (N, C, W)
@@ -670,9 +771,50 @@ class _LayerNorm(torch.autograd.Function):
         num_sms = torch.cuda.get_device_properties(x.device).multi_processor_count
         stream = torch.cuda.current_stream()
 
-        # Rows kernel keeps whole rows in one tile, so only use it while a row fits.
-        ROWS_MAX_TILE_N = 16384
-        if W == 1 and next_power_of_2(C) <= ROWS_MAX_TILE_N:
+        # Rows kernel keeps whole rows in one tile, so only use it while a row fits
+        # in registers. Longer rows go to the chunked dx kernel + separate dw/db kernel.
+        ROWS_MAX_TILE_N = 8192
+        if W == 1 and next_power_of_2(C) > ROWS_MAX_TILE_N:
+            ct.launch(
+                stream,
+                (N,),
+                _layer_norm_bwd_long_rows_dx_kernel,
+                (
+                    dx_squashed.view(N, C),
+                    dy_squashed.view(N, C),
+                    x_squashed.view(N, C),
+                    w_flat,
+                    mean.view(N),
+                    rstd.view(N),
+                    C,
+                    weight_shift,
+                    4096,
+                ),
+            )
+
+            TILE_M, TILE_N = 32, 256
+            num_c_tiles = (C + TILE_N - 1) // TILE_N
+            dw = torch.zeros((num_c_tiles * TILE_N,), dtype=torch.float32, device=x.device)
+            db = torch.zeros((num_c_tiles * TILE_N,), dtype=torch.float32, device=x.device)
+            if ctx.needs_input_grad[3] or ctx.needs_input_grad[4]:
+                num_row_tiles = (N + TILE_M - 1) // TILE_M
+                num_splits = max(1, min(num_row_tiles, (4 * num_sms) // num_c_tiles))
+                ct.launch(
+                    stream,
+                    (num_c_tiles, num_splits),
+                    _layer_norm_bwd_long_rows_dwdb_kernel,
+                    (
+                        dy_squashed.view(N, C),
+                        x_squashed.view(N, C),
+                        mean.view(N),
+                        rstd.view(N),
+                        dw,
+                        db,
+                        TILE_M,
+                        TILE_N,
+                    ),
+                )
+        elif W == 1:
             TILE_N = next_power_of_2(C)
             TILE_M = max(1, 4096 // TILE_N)
             grid = (min(num_sms, (N + TILE_M - 1) // TILE_M),)
