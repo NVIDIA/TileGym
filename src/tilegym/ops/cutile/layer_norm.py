@@ -601,6 +601,40 @@ def _layer_norm_bwd_dwdb_kernel(
     ct.atomic_add(db, offsets, ct.sum(acc_db, axis=1), check_bounds=False, memory_order=ct.MemoryOrder.RELAXED)
 
 
+# Backward tile settings. The default is the safe one, measured on A100 (sm_80): one
+# row per tile and small tiles, since multi-row tiles compile and run very badly there.
+# Bigger tiles are only used on GPUs they were measured on (B200 sm_100, RTX 5090 sm_120).
+_BWD_CFG_DEFAULT = {
+    "rows_max_tile_n": 4096,  # longer rows use the long-rows kernels
+    "rows_tile_elems": 1,  # TILE_M = max(1, rows_tile_elems // TILE_N) -> one row per tile
+    "rows_grid_per_sm": 2,
+    "long_dx_block_c": 1024,
+    "long_dwdb_tile": (16, 512),
+    "long_dwdb_splits_per_sm": 4,
+    "ncw_dx_tile_elems": 1024,
+    "ncw_dwdb_block_c": 16,
+    "ncw_dwdb_splits_per_sm": 4,
+}
+_BWD_CFG_BLACKWELL = {
+    "rows_max_tile_n": 8192,
+    "rows_tile_elems": 4096,
+    "rows_grid_per_sm": 1,
+    "long_dx_block_c": 4096,
+    "long_dwdb_tile": (32, 256),
+    "long_dwdb_splits_per_sm": 4,
+    "ncw_dx_tile_elems": 4096,
+    "ncw_dwdb_block_c": 32,
+    "ncw_dwdb_splits_per_sm": 2,
+}
+
+
+def _bwd_config(device):
+    major, _ = torch.cuda.get_device_capability(device)
+    if major in (10, 12):
+        return _BWD_CFG_BLACKWELL
+    return _BWD_CFG_DEFAULT
+
+
 def _squash_axis(x, start_dim, end_dim):
     """
     Squashes x to shape (N, C, W) where C are axes from start_dim to end_dim.
@@ -768,58 +802,16 @@ class _LayerNorm(torch.autograd.Function):
         dx_squashed = _squash_axis(dx, start_dim, end_dim)
         N, C, W = x_squashed.shape
         w_flat = weight.reshape(-1)
+        cfg = _bwd_config(x.device)
         num_sms = torch.cuda.get_device_properties(x.device).multi_processor_count
         stream = torch.cuda.current_stream()
+        need_dwdb = ctx.needs_input_grad[3] or ctx.needs_input_grad[4]
 
-        # Rows kernel keeps whole rows in one tile, so only use it while a row fits
-        # in registers. Longer rows go to the chunked dx kernel + separate dw/db kernel.
-        ROWS_MAX_TILE_N = 8192
-        if W == 1 and next_power_of_2(C) > ROWS_MAX_TILE_N:
-            ct.launch(
-                stream,
-                (N,),
-                _layer_norm_bwd_long_rows_dx_kernel,
-                (
-                    dx_squashed.view(N, C),
-                    dy_squashed.view(N, C),
-                    x_squashed.view(N, C),
-                    w_flat,
-                    mean.view(N),
-                    rstd.view(N),
-                    C,
-                    weight_shift,
-                    4096,
-                ),
-            )
-
-            TILE_M, TILE_N = 32, 256
-            num_c_tiles = (C + TILE_N - 1) // TILE_N
-            dw = torch.zeros((num_c_tiles * TILE_N,), dtype=torch.float32, device=x.device)
-            db = torch.zeros((num_c_tiles * TILE_N,), dtype=torch.float32, device=x.device)
-            if ctx.needs_input_grad[3] or ctx.needs_input_grad[4]:
-                num_row_tiles = (N + TILE_M - 1) // TILE_M
-                num_splits = max(1, min(num_row_tiles, (4 * num_sms) // num_c_tiles))
-                ct.launch(
-                    stream,
-                    (num_c_tiles, num_splits),
-                    _layer_norm_bwd_long_rows_dwdb_kernel,
-                    (
-                        dy_squashed.view(N, C),
-                        x_squashed.view(N, C),
-                        mean.view(N),
-                        rstd.view(N),
-                        dw,
-                        db,
-                        TILE_M,
-                        TILE_N,
-                    ),
-                )
-        elif W == 1:
+        if W == 1 and next_power_of_2(C) <= cfg["rows_max_tile_n"]:
+            # whole rows fit in one tile: one kernel for dx, dw and db
             TILE_N = next_power_of_2(C)
-            # Keep TILE_M * TILE_N <= 2048. Bigger multi-row tiles (e.g. 2 x 2048) take
-            # minutes to compile for sm_80 with tileiras 13.2, for no speed gain.
-            TILE_M = max(1, 2048 // TILE_N)
-            grid = (min(num_sms, (N + TILE_M - 1) // TILE_M),)
+            TILE_M = max(1, cfg["rows_tile_elems"] // TILE_N)
+            grid = (min(cfg["rows_grid_per_sm"] * num_sms, (N + TILE_M - 1) // TILE_M),)
             dw = torch.zeros((TILE_N,), dtype=torch.float32, device=x.device)
             db = torch.zeros((TILE_N,), dtype=torch.float32, device=x.device)
             ct.launch(
@@ -841,9 +833,50 @@ class _LayerNorm(torch.autograd.Function):
                     TILE_N,
                 ),
             )
+        elif W == 1:
+            # long rows: chunked dx kernel, then a separate dw/db kernel
+            ct.launch(
+                stream,
+                (N,),
+                _layer_norm_bwd_long_rows_dx_kernel,
+                (
+                    dx_squashed.view(N, C),
+                    dy_squashed.view(N, C),
+                    x_squashed.view(N, C),
+                    w_flat,
+                    mean.view(N),
+                    rstd.view(N),
+                    C,
+                    weight_shift,
+                    cfg["long_dx_block_c"],
+                ),
+            )
+            TILE_M, TILE_N = cfg["long_dwdb_tile"]
+            num_c_tiles = (C + TILE_N - 1) // TILE_N
+            dw = torch.zeros((num_c_tiles * TILE_N,), dtype=torch.float32, device=x.device)
+            db = torch.zeros((num_c_tiles * TILE_N,), dtype=torch.float32, device=x.device)
+            if need_dwdb:
+                num_row_tiles = (N + TILE_M - 1) // TILE_M
+                num_splits = max(1, min(num_row_tiles, (cfg["long_dwdb_splits_per_sm"] * num_sms) // num_c_tiles))
+                ct.launch(
+                    stream,
+                    (num_c_tiles, num_splits),
+                    _layer_norm_bwd_long_rows_dwdb_kernel,
+                    (
+                        dy_squashed.view(N, C),
+                        x_squashed.view(N, C),
+                        mean.view(N),
+                        rstd.view(N),
+                        dw,
+                        db,
+                        TILE_M,
+                        TILE_N,
+                    ),
+                )
         else:
+            # general (N, C, W) layout
             BLOCK_SIZE_W = min(next_power_of_2(W), 128)
-            BLOCK_SIZE_C = min(next_power_of_2(C), max(1, 4096 // BLOCK_SIZE_W))
+            BLOCK_SIZE_C = min(next_power_of_2(C), max(1, cfg["ncw_dx_tile_elems"] // BLOCK_SIZE_W))
             ct.launch(
                 stream,
                 (N, (W + BLOCK_SIZE_W - 1) // BLOCK_SIZE_W),
@@ -862,11 +895,12 @@ class _LayerNorm(torch.autograd.Function):
                 ),
             )
 
+            BLOCK_SIZE_C = min(next_power_of_2(C), cfg["ncw_dwdb_block_c"])
             num_c_tiles = (C + BLOCK_SIZE_C - 1) // BLOCK_SIZE_C
             dw = torch.zeros((num_c_tiles * BLOCK_SIZE_C,), dtype=torch.float32, device=x.device)
             db = torch.zeros((num_c_tiles * BLOCK_SIZE_C,), dtype=torch.float32, device=x.device)
-            if ctx.needs_input_grad[3] or ctx.needs_input_grad[4]:
-                num_splits = max(1, min(N, (2 * num_sms) // num_c_tiles))
+            if need_dwdb:
+                num_splits = max(1, min(N, (cfg["ncw_dwdb_splits_per_sm"] * num_sms) // num_c_tiles))
                 ct.launch(
                     stream,
                     (num_c_tiles, num_splits),

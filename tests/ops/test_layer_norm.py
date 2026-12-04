@@ -289,6 +289,28 @@ class Test_LayerNormBackward(common.PyTestCase):
         torch.testing.assert_close(w_t.grad.float(), w_r.grad, rtol=tol, atol=tol)
         torch.testing.assert_close(b_t.grad.float(), b_r.grad, rtol=tol, atol=tol)
 
+    @pytest.mark.parametrize(
+        "shape, start_dim, end_dim, weight_shift",
+        [
+            ((256, 256), 1, 2, 0.0),
+            ((1004, 2456), 1, 2, 1.0),
+            ((512, 8192), 1, 2, 0.0),
+            ((100, 16384), 1, 2, 0.0),
+            ((16, 256, 128), 1, 2, 1.0),
+            ((8, 300, 5), 1, 2, 0.0),
+        ],
+        ids=lambda x: str(x),
+    )
+    @pytest.mark.parametrize("cfg_name", ["_BWD_CFG_DEFAULT", "_BWD_CFG_BLACKWELL"])
+    @pytest.mark.parametrize("backend", _backends)
+    def test_op_backward_all_configs(self, shape, start_dim, end_dim, weight_shift, cfg_name, backend, monkeypatch):
+        # run both tile configs on whatever GPU this is, not only the one picked for it
+        from tilegym.ops.cutile import layer_norm as ln
+
+        cfg = getattr(ln, cfg_name)
+        monkeypatch.setattr(ln, "_bwd_config", lambda device: cfg)
+        self.test_op_backward(shape, start_dim, end_dim, weight_shift, torch.bfloat16, backend)
+
     @pytest.mark.parametrize("requires_grad_wb", [False, True])
     @pytest.mark.parametrize("backend", _backends)
     def test_op_backward_dx_only(self, requires_grad_wb, backend):
