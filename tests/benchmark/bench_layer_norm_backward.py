@@ -48,13 +48,16 @@ def run_backward(x_shape, w_shape, start_dim, end_dim, dtype, backend, device):
     y = layer_norm(x, w, b)
     fn = lambda: torch.autograd.grad(y, (x, w, b), dy, retain_graph=True)
 
-    ref = make_layer_norm("pytorch", start_dim, end_dim, eps)
-    x_r = x.detach().float().requires_grad_(True)
-    w_r = w.detach().float().requires_grad_(True)
-    b_r = b.detach().float().requires_grad_(True)
-    ref_grads = torch.autograd.grad(ref(x_r, w_r, b_r), (x_r, w_r, b_r), dy.float())
-    for g, g_r in zip(fn(), ref_grads):
-        torch.testing.assert_close(g.float(), g_r, atol=5e-2, rtol=5e-2)
+    # only check the kernel under test; the baselines are just timed
+    # (Liger keeps mean/rstd in the input dtype, so its bf16 dweight drifts more)
+    if backend == "cutile":
+        ref = make_layer_norm("pytorch", start_dim, end_dim, eps)
+        x_r = x.detach().float().requires_grad_(True)
+        w_r = w.detach().float().requires_grad_(True)
+        b_r = b.detach().float().requires_grad_(True)
+        ref_grads = torch.autograd.grad(ref(x_r, w_r, b_r), (x_r, w_r, b_r), dy.float())
+        for g, g_r in zip(fn(), ref_grads):
+            torch.testing.assert_close(g.float(), g_r, atol=5e-2, rtol=5e-2)
 
     ms = profile_with_l2flush(fn)
     return backward_bytes(x) * 1e-9 / (ms * 1e-3)
