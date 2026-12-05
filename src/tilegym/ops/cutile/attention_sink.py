@@ -197,7 +197,7 @@ def _cutile_autotune_attention_sink(
 
     cache_key = (batch_size, n_heads, n_ctx, head_dim, n_kv_ctx, bandwidth, q.dtype, str(q.device))
     if cache_key not in _attention_sink_tune_cache:
-        with ct.compiler_timeout(5):
+        with ct.compiler_timeout(30):
             result = exhaustive_search(
                 list(_attention_sink_autotune_configs()),
                 stream,

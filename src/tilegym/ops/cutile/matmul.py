@@ -422,7 +422,7 @@ def _cutile_autotune_matmul(stream, a, b, c, trans_a, trans_b):
         configs = list(_matmul_autotune_configs(a.dtype))
         if is_autotune_disabled():
             configs = configs[:1]
-        with ct.compiler_timeout(5):
+        with ct.compiler_timeout(30):
             result = exhaustive_search(
                 configs,
                 stream,
@@ -453,7 +453,7 @@ def _cutile_autotune_static_persistent_matmul(stream, a, b, c, M, N, K, trans_a,
         configs = list(_static_persistent_matmul_autotune_configs(a.dtype))
         if is_autotune_disabled():
             configs = configs[:1]
-        with ct.compiler_timeout(5):
+        with ct.compiler_timeout(30):
             result = exhaustive_search(
                 configs,
                 stream,

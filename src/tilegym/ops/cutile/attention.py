@@ -796,7 +796,7 @@ def _cutile_autotune_fmha(
             str(q.device),
         )
         if fwd_cache_key not in _fmha_fwd_tune_cache:
-            with ct.compiler_timeout(5):
+            with ct.compiler_timeout(30):
                 result = exhaustive_search(
                     list(_fmha_autotune_configs(hidden_size)),
                     stream,
@@ -1116,7 +1116,7 @@ def _fmha_backward(
             str(q.device),
         )
         if dkdv_cache_key not in _fmha_bwd_dkdv_tune_cache:
-            with ct.compiler_timeout(5):
+            with ct.compiler_timeout(30):
                 result = exhaustive_search(
                     list(_fmha_bwd_dkdv_autotune_configs(hidden_size)),
                     stream,
@@ -1218,7 +1218,7 @@ def _fmha_backward(
             str(q.device),
         )
         if dq_cache_key not in _fmha_bwd_dq_tune_cache:
-            with ct.compiler_timeout(5):
+            with ct.compiler_timeout(30):
                 result = exhaustive_search(
                     list(_fmha_bwd_dq_autotune_configs(hidden_size)),
                     stream,
