@@ -572,8 +572,8 @@ class Test_W8A8BlockFp8Matmul(common.PyTestCase):
     @pytest.mark.parametrize("output_dtype", [torch.float32])
     @pytest.mark.parametrize("backend", _backends)
     def test_op(self, batch_size, weight_shapes, block_n, block_k, output_dtype, arch, backend, request):
-        if arch == "sm80":
-            pytest.skip("FP8 is not supported on sm80 (Ampere).")
+        if not common.supports_fp8(arch):
+            pytest.skip(f"FP8 needs sm89 or later, got {arch}.")
         if tilegym.is_backend_available(backend):
             tilegym.set_backend(backend)
         else:
@@ -633,8 +633,8 @@ class Test_W8A8BlockFp8Matmul(common.PyTestCase):
         record_property,
     ):
         self.setUp()
-        if arch == "sm80":
-            pytest.skip("FP8 is not supported on sm80 (Ampere).")
+        if not common.supports_fp8(arch):
+            pytest.skip(f"FP8 needs sm89 or later, got {arch}.")
         # The autotune pruner drops configs where BLOCK_M > batch_size, so a small
         # batch_size directly caps BLOCK_M.  sm90 WGMMA and sm100 tcgen05.mma both
         # require M >= 64 (and block-scaled variants require M >= 128), so any

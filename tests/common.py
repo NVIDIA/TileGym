@@ -26,6 +26,12 @@ from tilegym.benchmark import benchmark_eager
 
 from .config import Config
 
+
+def supports_fp8(arch: str) -> bool:
+    """Whether an ``smXY`` arch has FP8 types, which need compute capability 8.9+."""
+    match = re.fullmatch(r"sm(\d+)", arch)
+    return match is None or int(match.group(1)) >= 89
+
 # Cleared by the disable_cudagraph marker for work that cannot be captured.
 USE_CUDA_GRAPH = True
 
