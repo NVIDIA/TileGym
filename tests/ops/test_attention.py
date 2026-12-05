@@ -69,8 +69,8 @@ class _FMHAPerfBase(common.PyTestCase):
         """Correctness check of the entry point against the SDPA reference."""
         if arch in ["sm120", "sm121"]:
             pytest.skip("Skip on sm120, sm121: limited shared memory size.")
-        if arch in ["sm80"] and dtype == torch.float8_e5m2:
-            pytest.skip("Skip on sm80: float8_e5m2 is not supported")
+        if not common.supports_fp8(arch) and dtype == torch.float8_e5m2:
+            pytest.skip(f"float8_e5m2 needs sm89 or later, got {arch}.")
         try:
             set_backend(backend)
         except Exception as e:
