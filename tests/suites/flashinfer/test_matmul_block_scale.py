@@ -128,10 +128,12 @@ class Test_FlashInfer_BlockScaledMatmul(common.PyTestCase):
         reason="bs_matmul is only supported on sm100, sm103, sm107, sm120, sm121 now",
     )
     @pytest.mark.parametrize(
-        "m, n, k, trans_a, trans_b",
+        "m, n, k, trans_a, trans_b, c_dtype",
         [
-            (8192, 8192, 8192, False, True),
-            (8192, 8192, 8192, True, False),
+            (8192, 8192, 8192, False, True, torch.float16),
+            (8192, 8192, 8192, True, False, torch.float16),
+            (1024, 1024, 1024, False, True, torch.float8_e4m3fn),
+            (1024, 1024, 1024, True, False, torch.float8_e4m3fn),
         ],
     )
     @pytest.mark.parametrize(
@@ -143,10 +145,6 @@ class Test_FlashInfer_BlockScaledMatmul(common.PyTestCase):
             ("e2m1", "e2m1", "float8_e8m0fnu", 32),
         ],
     )
-    @pytest.mark.parametrize(
-        "c_dtype",
-        [torch.float16],
-    )
     @pytest.mark.parametrize("backend", _backends)
     @pytest.mark.parametrize("persistent_mode", ["none", "static"])
     def test_op(
@@ -156,24 +154,21 @@ class Test_FlashInfer_BlockScaledMatmul(common.PyTestCase):
         k,
         trans_a,
         trans_b,
+        c_dtype,
         a_dtype,
         b_dtype,
         scale_dtype,
         vec_size,
-        c_dtype,
         persistent_mode,
         backend,
         monkeypatch,
     ):
+        try:
+            tilegym.set_backend(backend)
+        except Exception as e:
+            pytest.skip(f"Backend is not supported: {e}")
         self.setUp()
         monkeypatch.setenv("TILEGYM_DISABLE_AUTOTUNE", "1")
-        if backend in _backends:
-            if tilegym.is_backend_available(backend):
-                tilegym.set_backend(backend)
-            else:
-                pytest.skip(f"Backend {backend} is not available")
-        else:
-            pytest.skip(f"Backend {backend} not supported")
 
         torch.manual_seed(42)
         configs = BlockScaleConfig(
@@ -194,14 +189,12 @@ class Test_FlashInfer_BlockScaledMatmul(common.PyTestCase):
         b_scale_5d = _pack_scale_2d_to_5d(b_scale)
         c = flashinfer.ops.bs_matmul(a, b, a_scale_5d, b_scale_5d, c_dtype, config_dict)
 
-        try:
+        if c_dtype == torch.float8_e4m3fn:
+            torch.testing.assert_close(
+                ref_c.to(torch.float8_e4m3fn).to(torch.float32), c.to(torch.float32), atol=1e-2, rtol=0.125
+            )
+        else:
             torch.testing.assert_close(ref_c, c.to(torch.float32), atol=1e-2, rtol=1e-2)
-        except AssertionError as e:
-            if "Tensor-likes are not close" in str(e) and c_dtype == torch.float8_e4m3fn:
-                pytest.skip(
-                    "Skip due to result mismatch when c_dtype is float8_e4m3fn, which is not specific to this backend"
-                )
-            raise e
 
     @pytest.mark.skipif(
         torch.cuda.get_device_capability() not in [(10, 0), (10, 3), (10, 7), (12, 0), (12, 1)],
@@ -270,6 +263,11 @@ class Test_FlashInfer_BlockScaledMatmul(common.PyTestCase):
             pytest.xfail("Shared memory exhaustion on sm120: kernel requires >100 KB (hardware limit 102 KB)")
         if torch.cuda.get_device_capability()[0] == 12 and a_dtype == "e2m1" and b_dtype == "e2m1":
             pytest.xfail("Shared memory exhaustion on sm120: kernel requires >100 KB (hardware limit 102 KB)")
+        if c_dtype == torch.float8_e4m3fn:
+            pytest.skip(
+                "Skip c_dtype=float8_e4m3fn in test_perf: unscaled FP8 output always fails the fp32 tolerance check; "
+                "skip before autotuning"
+            )
 
         torch.manual_seed(42)
         configs = BlockScaleConfig(
@@ -291,14 +289,7 @@ class Test_FlashInfer_BlockScaledMatmul(common.PyTestCase):
         framework_fn = lambda: flashinfer.ops.bs_matmul(a, b, a_scale_5d, b_scale_5d, c_dtype, config_dict)
         c = flashinfer.ops.bs_matmul(a, b, a_scale_5d, b_scale_5d, c_dtype, config_dict)
 
-        try:
-            torch.testing.assert_close(ref_c, c.to(torch.float32), atol=1e-2, rtol=1e-2)
-        except AssertionError as e:
-            if "Tensor-likes are not close" in str(e) and c_dtype == torch.float8_e4m3fn:
-                pytest.skip(
-                    "Skip due to result mismatch when c_dtype is float8_e4m3fn, which is not specific to this backend"
-                )
-            raise e
+        torch.testing.assert_close(ref_c, c.to(torch.float32), atol=1e-2, rtol=1e-2)
 
         res = common.benchmark_framework(backend, framework_fn)
         record_property("benchmark", res)
