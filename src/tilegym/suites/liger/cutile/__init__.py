@@ -4,6 +4,7 @@
 
 """CuTile implementations for liger suite."""
 
+from . import attn_res  # noqa: F401
 from . import cross_entropy  # noqa: F401
 from . import dyt  # noqa: F401
 from . import fused_add_rms_norm  # noqa: F401
@@ -29,6 +30,7 @@ from . import sparsemax  # noqa: F401
 from . import swiglu  # noqa: F401
 from . import tiled_mlp  # noqa: F401
 from . import tvd  # noqa: F401
+from .attn_res import AttnResCuTileFunction  # noqa: F401
 from .cross_entropy import CrossEntropyCuTileFunction  # noqa: F401
 from .experimental import DPOLossCuTileFunction  # noqa: F401
 from .experimental import dpo_loss  # noqa: F401
@@ -55,6 +57,7 @@ from .swiglu import SwiGLUCuTileFunction  # noqa: F401
 from .tvd import TVDLossCuTileFunction  # noqa: F401
 
 __all__ = [
+    "AttnResCuTileFunction",
     "CrossEntropyCuTileFunction",
     "FusedLinearJSDCuTileFunction",
     "GEGLUCuTileFunction",
@@ -66,6 +69,7 @@ __all__ = [
     "ModulatedRMSNormCuTileFunction",
     "MultiTokenAttentionCuTileFunction",
     "SparsemaxCuTileFunction",
+    "attn_res",
     "cross_entropy",
     "fused_linear_jsd",
     "fused_neighborhood_attention",
