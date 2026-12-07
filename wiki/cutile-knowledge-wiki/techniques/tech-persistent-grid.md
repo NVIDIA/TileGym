@@ -81,7 +81,7 @@ grid = (min(NUM_SM * occupancy, n_rows), 1, 1)   # occupancy from autotune cfg
 - Dynamic-trip persistent GEMM 25% faster than the static full unroll; nested dynamic-in-dynamic loops compiled and pipelined (two mma-heavy kernels). Previous measurements. [2026-07, B200, cuda-tile 1.2.0, N=2 kernels]
 
 - unsloth grouped_gemm fwd/dX: true persistent pattern (grid=NUM_SMS, tile-stride loop) eliminating host-side tile mapping, its caching, and the GPU-to-CPU sync from `m_sizes.tolist()`; CUDAGraph benchmark added in the same change.
-- rms_norm backward replaced by a persistent grid-stride kernel that accumulates per-block dW partials into a (grid, TILE_N) buffer.
+- rms_norm backward uses a persistent grid-stride kernel that accumulates per-block dW in registers and adds once per block with relaxed `ct.atomic_add` into a zero-filled `(TILE_N,)` buffer (`src/tilegym/ops/cutile/rms_norm.py`).
 - cuTile GEMM persistent loop: `while` converted to `for current_pid in range(pid, total_tiles, NUM_PROGRAMS)` — the change exists specifically because forOp compiles to faster code than whileOp.
 - B200, bmm: same while-to-for persistent conversion, plus a 2D accumulator replacing a 3D one and transposed-A handled by a 3D load + `ct.permute`. [2026-07]
 - recurrent_gated_delta_rule: persistent variant added alongside its autotune space.

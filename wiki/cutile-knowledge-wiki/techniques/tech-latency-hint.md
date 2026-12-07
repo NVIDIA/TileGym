@@ -51,7 +51,7 @@ ct.gather(x, (row, offs), latency=1)
   iterations early to honor the budget, inflating register pressure into spill cliffs. If an op has
   single-chunk and multi-chunk dispatch paths, apply the hint only in the single-chunk variant.
 - **Deeper is not better**: measured sweeps have picked latency=1 over 2 and 3 on register-heavy backward
-  kernels (see Evidence) — treat the integer as a tuned knob, not a dial to max out.
+  kernels (see the fused_chunk evidence) — treat the integer as a tuned knob, not a dial to max out.
 - **But shallow is dangerous on mma-fed mainloop loads — hint depth must match the load's role.** On a
   plain bf16 GEMM where deep mainloop hints (latency=8) gained only ~1% over no hints, the SAME loads at
   latency=2 lost 15%: a shallow hint overrides the compiler's own deeper schedule and strangles
@@ -60,13 +60,15 @@ ct.gather(x, (row, offs), latency=1)
   mainloop load, omit the hint rather than guessing low. `latency=1` on stores measured free-to-slightly-
   positive on the same body.
 - The kernel's register footprint must leave room for pipelining to engage at all; splitting a monolithic
-  kernel into two sweeps has been the enabling move (see Evidence).
+  kernel into two sweeps has been the enabling move (see the fused_chunk evidence).
 - The hint needs enough work to hide the extra in-flight state — small rows (n_cols<4096) with low
   compute-to-memory ratio have regressed under the same hint that wins on larger rows.
 - A winning hinted gather can *be* the pipeline: replacing it with a TMA `ct.load` has removed the pipeline
   and regressed — do not "upgrade" a hinted gather to TMA without an A/B.
 
 ## Evidence
+
+- GB200 sm_100, FLA fused_chunk bwd (ungated, non-varlen path), worst shape (2,16384,16,128,128): the single backward kernel is split into dq and dkv sweeps (`fused_chunk_bwd_kernel_dq` / `fused_chunk_bwd_kernel_dkv`, `src/tilegym/suites/fla/cutile/linear_attention_fused_chunk.py`) so each half's register footprint lets `latency=N` pipelining engage; previously measured latency=1 at dq 339us / dkv 529us, beating latency=2 (383/550) and latency=3 (382/585) — deeper pipelining spills. The chunk-loop loads in both split kernels use `_SPLIT_LATENCY = 1`. [2026-07]
 - cuTile matmul: `ct.load` cost exposed as autotune knob LOAD_LATENCY (1..10, -1 = compiler-inferred); only sm90 tunes it, all other arches keep -1. [2026-07]
 - Other in-repo instances (B200/sm_100): liger FNA K=2/V=4/Q=2 with loads kept inside the `ct.mma` loop; flashinfer paged loads latency=2; liger persistent row loops latency=3; grpo_loss gather latency=10. [2026-07]
 - Prior measured magnitudes: fused_add_rms_norm bwd single-chunk kernel +29% (n_cols=4096) and +45% (n_cols=8192) from `latency=3` on the row-loop gathers; rms_norm bwd +9% regression at n_cols=2048 from the same hint; MLA decode found `latency=2` optimal with `latency=3` neutral-to-regressing. [2026-07, B200]

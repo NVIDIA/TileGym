@@ -16,8 +16,9 @@ summary: Loop-carried prefix sums and contended bin counts — latency-bound sha
 Two related primitives that appear on their own and as stages inside larger kernels:
 
 - **Scan (prefix sum / cumsum):** `out[i] = f(out[i-1], in[i])` along one axis — gated log-decay
-  accumulators in linear attention (`g_cum = ct.cumsum(g_raw, axis=0)` in
-  `src/tilegym/ops/cutile/chunk_gated_delta_rule.py`).
+  accumulators in linear attention (`g_cum = ct.cumsum(g, axis=0)` in `_chunk_cumsum_kernel`,
+  `src/tilegym/ops/cutile/chunk_gated_delta_rule.py`), and global forward/reverse time-axis scans
+  (`chunk_global_cumsum_vector_kernel`, `src/tilegym/suites/fla/cutile/linear_attention_fused_chunk.py`).
 - **Histogram (binning / bincount):** count occurrences of each key into a small bin array, e.g. tokens per
   expert in MoE routing (`_moe_align_block_size_stage1_kernel`,
   `src/tilegym/ops/cutile/moe_align_block.py`).
@@ -33,7 +34,9 @@ that `moe.py` then consumes.
   depends on its predecessor along the scan axis. Within a tile, `ct.cumsum` (forward or `reverse=True`)
   resolves the chain in one op; across tiles, a carry must be propagated. The in-repo pattern is a
   **chunk-carry loop**: one CTA owns a row (or feature slice), walks it in BT-sized chunks, and carries the
-  running total `b_z` across chunk iterations.
+  running total `b_z` across chunk iterations — the loop body of `chunk_global_cumsum_vector_kernel`
+  in `src/tilegym/suites/fla/cutile/linear_attention_fused_chunk.py` (snippet:
+  `reference/fused-chunk-causal-mask.md`).
 
 - **Histogram is data-parallel reads with contended writes.** Each input element issues one atomic
   increment on a bin.
@@ -51,10 +54,14 @@ that `moe.py` then consumes.
 ## What dominates performance
 
 - **Loop-carried latency, when the parallel dimensions are thin.** The scan chain is exposed latency: the
-  next chunk's cumsum cannot retire until the carry arrives. On GB200, the D64 suffix (reverse) scan in the
-  linear-attention suite is latency-bound on its loop-carried cumsum and runs best with the scan tile
-  narrowed to BT=32, while forward scans and wider feature dims run BT=128 — both retuned from a uniform
-  BT=64.
+  next chunk's cumsum cannot retire until the carry arrives. On GB200, the D64 suffix (reverse) scan on the
+  FLA fused-chunk path was previously measured to be latency-bound on its loop-carried cumsum and to run
+  best with the scan tile narrowed to BT=32, while forward scans and reverse scans at other feature widths
+  run BT=128 — both retuned from a uniform BT=64 (`chunk_global_cumsum_vector`,
+  `src/tilegym/suites/fla/cutile/linear_attention_fused_chunk.py`; snippet:
+  `reference/fused-chunk-block-size.md`). The tile choice is per call site: the chunked path's own
+  wrapper (`src/tilegym/suites/fla/cutile/linear_attention_chunk.py`) keeps BT=64 except for forward
+  scans with T >= 128, which use BT=128.
 
   Wider tiles amortize loads but
   lengthen the serial critical path per iteration — the tradeoff flips with scan direction and feature width.
@@ -68,7 +75,7 @@ that `moe.py` then consumes.
   serial arithmetic (pattern measured on persistent row loops with `latency=3` in the liger B200 batch).
 - **When parallel-scan decompositions pay:** only when a *single* scan is long and the surrounding grid is
   too thin to fill the machine. If batch × heads × feature-blocks already covers the SMs (the common LLM
-  case — the global-cumsum kernel launches `(cdiv(S, BS), N*H)` CTAs), a per-row sequential chunk-carry
+  case — `chunk_global_cumsum_vector` launches `(cdiv(S, BS), N*H)` CTAs), a per-row sequential chunk-carry
   loop is simpler and avoids the extra kernel round-trips of reduce-then-scan. Conversely, for small bin
   arrays (E experts) a single-CTA serial pass is always cheaper than a decomposition — the whole stage is a
   few microseconds of launch-bound work.
@@ -95,3 +102,4 @@ that `moe.py` then consumes.
 |---|---|
 | MoE align pipeline (histogram → padded cumsum → bucketed scatter) | `src/tilegym/ops/cutile/moe_align_block.py` |
 | Gated-decay cumsum inside chunked linear attention | `src/tilegym/ops/cutile/chunk_gated_delta_rule.py` |
+| Global forward/reverse vector scan with chunk carry | `src/tilegym/suites/fla/cutile/linear_attention_fused_chunk.py` |

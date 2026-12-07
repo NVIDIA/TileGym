@@ -16,7 +16,7 @@ summary: Index-driven data movement — perf is decided by coalescing along the 
 Data movement where the addresses come from another tensor:
 
 - **Embedding lookup:** rows of a weight table selected by an id tensor — BERT's three-table lookup fused
-  with layer norm (`ct.gather(word_embedding_weight, (input_weight_index, col_offsets))`).
+  with layer norm (one `ct.gather(table, (row_index, col_offsets))` per table).
 - **Index-select / permuted rows:** MoE expert GEMM reads token rows of A through `sorted_token_ids`
   and scatters output rows back through the same permutation
   (`src/tilegym/ops/cutile/moe.py`).
@@ -52,11 +52,17 @@ Data movement where the addresses come from another tensor:
   cross-entropy label extraction replaced a mask-and-`ct.sum` over a BLOCK_SIZE=32768 tile with one scalar
   `ct.gather((row, label))` — O(1) instead of O(BLOCK_SIZE).
 - **Gather vs TMA is a per-kernel measurement, not a rule.** Both migration directions are real, measured moves:
+  - TMA wins when the access is affine and the descriptor is low-dimensional: KV-cache `cat` moved from
+    gather/scatter to 2D TMA `ct.load`/`ct.store` over reshaped 2D views; `Array.slice` (runtime
+    start/stop) isolates each output region, and the host passes `SLICE_DIVISOR=16` when every slice
+    start/stop in the launch group is divisible by 16 (otherwise 1) so the kernel exposes the
+    alignment proof to cuTile (`src/tilegym/ops/cutile/cat.py`) — see `reference/cat-slice-offset.md`.
   - TMA loses when descriptor setup dominates small transfers: unsloth RoPE replaced 4D/5D TMA loads with
     1D gather/scatter flat addressing at half_head_dim=32, taking all RoPE cases from 1.13–1.18x to 1.00x
     vs Triton on B200.
-  - fp8_quantization_matmul on B200 settled on the gather/scatter memory path; a later
-    TMA-transposed-load rewrite was reverted.
+  - fp8_quantization_matmul on B200 first settled on the gather/scatter memory path; a later
+    TMA-transposed-load rewrite was reverted. The current kernel autotunes a non-transposed TMA
+    operand path against the gather path; its scales stay on gather.
   - Converting a gather to a TMA load changes padding semantics: TMA cannot pad `-inf`, so the
     cross-entropy fwd conversion used `PaddingMode.ZERO` plus `ct.where` re-injection.
 - **Batch the indirection at the coarsest grain.** For paged KV, gather *pages*, not tokens:
@@ -96,3 +102,4 @@ Data movement where the addresses come from another tensor:
 | MoE expert GEMM: gathered A rows, scattered C rows | `src/tilegym/ops/cutile/moe.py` |
 | Token sorting that feeds the MoE gather | `src/tilegym/ops/cutile/moe_align_block.py` |
 | Paged-KV decode / prefill attention (page-level gather TMA) | `src/tilegym/suites/flashinfer/cutile/fmha_decode_bsr.py`, `src/tilegym/suites/flashinfer/cutile/fmha_prefill_bsr.py` |
+| Gather→TMA boundary case (KV-cache cat) | `src/tilegym/ops/cutile/cat.py` |
