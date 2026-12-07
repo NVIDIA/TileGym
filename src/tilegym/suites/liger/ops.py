@@ -18,6 +18,18 @@ from tilegym.backend import get_current_backend
 
 
 @dispatch(
+    "liger.attn_res",
+)
+def attn_res(
+    V_stacked: torch.Tensor,
+    w_query: torch.Tensor,
+    w_norm: torch.Tensor,
+    eps: float = 1e-6,
+) -> torch.Tensor:
+    raise NotImplementedError(f"attn_res is not implemented for {get_current_backend()}")
+
+
+@dispatch(
     "liger.jsd",
 )
 def jsd(

@@ -18,6 +18,7 @@ if is_backend_available("cutile"):
     from . import cutile as _cutile_impl
 
 # Import unified interface
+from .ops import attn_res
 from .ops import cross_entropy
 from .ops import dpo_loss
 from .ops import dyt
@@ -46,6 +47,7 @@ from .ops import tiled_mlp
 from .ops import tvd
 
 __all__ = [
+    "attn_res",
     "cross_entropy",
     "fused_linear_jsd",
     "fused_neighborhood_attention",
