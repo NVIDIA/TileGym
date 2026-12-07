@@ -49,7 +49,9 @@ system and how the strided variant assembles its tiles:
   chunk of the trailing dim; reducing axis 0 yields per-`w` statistics vectorized across `W` lanes.
   The `W` axis supplies the memory coalescing that the strided `C` axis cannot.
 - Weight gradient (backward) is a *column* reduction across all rows — orthogonal to the row-parallel
-  `dx` — so it decomposes into per-block partials plus a second-stage reduction.
+  `dx` — so persistent kernels accumulate per-block `dw` locally in registers and combine across
+  blocks either via a single relaxed atomic add per block (core `rms_norm`) or via a per-block
+  partial buffer plus a second-stage reduction (Liger `rms_norm` / `fused_add_rms_norm`).
 
 ## What dominates performance
 
@@ -74,9 +76,12 @@ system and how the strided variant assembles its tiles:
 
   Treat those numbers as priors to re-measure, scoped to that kernel.
 - **Tile shape by row width.** Rows-per-tile shrinks as the row widens: the static-persistent
-  rms_norm picks `TILE_SIZE_M` from `TILE_SIZE_N = next_power_of_2(N)` (16 rows when
-  `TILE_SIZE_N` ≤ 1024, 4 default, 2 when `TILE_SIZE_N` ≥ 16384), and the mode heuristic switches
-  between one-CTA-per-row and persistent scheduling at `M > NUM_SMS * 2` (both in
+  rms_norm picks `TILE_SIZE_M` from `TILE_SIZE_N = next_power_of_2(N)` (32 rows up to
+  `TILE_SIZE_N` = 1024, 16 at 2048, 4 from 4096, 2 when `TILE_SIZE_N` ≥ 16384; the heights up to 4096
+  pair with an 8-worker-warp kernel variant — with `occupancy=2` at `TILE_SIZE_N == 4096` on
+  non-SM107 GPUs, while SM107 keeps `occupancy=1` across `TILE_SIZE_N == 4096`, using 8 worker warps
+  for 2049–4095 and the default worker warps at exact `N == 4096`), and the mode
+  heuristic switches between one-CTA-per-row and persistent scheduling at `M > NUM_SMS * 2` (both in
   `cutile/rms_norm.py`). The legacy persistent layer_norm exposes the same knob as an autotuned
   `BLOCK_N` (`cutile/layer_norm_legacy.py`).
 - **Gather/scatter vs tiled load on the strided variant.** With the reduction dim at stride `W`, the
@@ -99,10 +104,12 @@ system and how the strided variant assembles its tiles:
   and fp32, not a fixed byte count — and routes narrow-`W` shapes to the gather kernel
   (`src/tilegym/ops/cutile/layer_norm.py`; snippets: `reference/layer-norm-gather-load.md`,
   `reference/layer-norm-mean-offsets.md`).
-- **Split reduction for weight grads.** rms_norm backward accumulates each block's `dw` contribution
-  into a `(grid, TILE_N)` fp32 partial buffer inside the persistent loop, and the host finishes with
-  `dwp.sum(0)` (`cutile/rms_norm.py`) — avoiding both atomics and an `M×N`
-  temporary.
+- **Cross-row weight-grad combine.** Core `rms_norm` backward (`cutile/rms_norm.py`) accumulates each
+  block's `dw` in registers over its persistent row loop and adds it once per block with relaxed
+  `ct.atomic_add(..., memory_order=ct.MemoryOrder.RELAXED)` into a zero-filled fp32 `(TILE_N,)`
+  buffer (the host slices to `N`) — avoiding both an `M×N` temporary and a second reduction kernel.
+  Suite kernels that avoid atomics (such as `src/tilegym/suites/liger/cutile/rms_norm.py`) write each
+  block's register-accumulated `dw` to a `(grid, N)` partial buffer and combine it in a second stage.
 - **Zero-padding as a correctness lever for reductions.** With `TILE_SIZE_N = next_power_of_2(N)`,
   out-of-range lanes must contribute zero to sums of squares; `padding_mode=ZERO` on loads is what
   guarantees that. The rms_norm forward load carries the rationale in-line (plus a scoped latency
@@ -122,8 +129,9 @@ system and how the strided variant assembles its tiles:
   tile load and store (the `latency=10` load and `latency=3` store shown above, `cutile/rms_norm.py`).
 - **Explicit masking + sentinel-redirect scatter** — required whenever offsets are hand-computed
   over a strided layout; gather bounds checks do not protect against in-buffer wrong-row hits.
-- **Split two-stage reduction** — per-block partials plus host (or second-kernel) combine for
-  cross-row gradients.
+- **Cross-row gradient reduction** — accumulate per-block `dw` in registers over a persistent loop,
+  then combine across blocks with either one relaxed `ct.atomic_add` per block (core `rms_norm`) or a
+  `(grid, N)` partial buffer plus second-stage reduction (Liger `rms_norm`).
 - **Zero padding-mode on reduction inputs** — makes non-power-of-two widths safe without per-lane
   predication.
 

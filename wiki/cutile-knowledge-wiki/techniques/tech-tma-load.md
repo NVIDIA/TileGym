@@ -93,6 +93,8 @@ ct.store(Y, index=(0, 0), tile=ct.cat((left, right), axis=1))  # one assembled s
 
 ## Evidence
 - Quad-row and octo-row grouped loads on odd-row bf16 weights: full TMA rate restored on two kernels; grouped-vs-gather crossover ~30-50 MB. Previous measurements. [2026-07, B200, cuda-tile 1.2.0, N=2 kernels]
+
+- B200, ops/cutile `cat` (KV-cache): gather/scatter rewritten to 2D TMA `ct.load`/`ct.store` over reshaped 2D views; `Array.slice` with runtime start/stop isolates each output region, and the host sets `SLICE_DIVISOR=16` only when all slice starts/stops in the launch group are divisible by 16 (else 1) so the TMA store sees the alignment proof. [2026-07]
 - B200, unsloth cross_entropy_loss fwd: `ct.gather` replaced by TMA `ct.load` with `PaddingMode.ZERO` + `ct.where` re-injecting -inf, because TMA cannot pad -inf directly; a later pass put this row load back to a bounds-check-eliminated gather — the -inf padding pattern stands, but each TMA row-load conversion stays a per-kernel measured choice. [2026-07]
 - B200, unsloth RoPE: 4D/5D TMA loads replaced by flat 1D gather/scatter because descriptor setup dominated at `half_head_dim=32`; previously measured: all RoPE cases went from 1.13-1.18x to 1.00x vs Triton. [2026-07]
 - Other in-repo instances (B200): flashinfer paged loads (`allow_tma=True`, latency=2) and the page-level gather TMA replacing `ct.cat` of per-page loads; liger 2D row loads/stores and 1D weight loads; unsloth w8a8 TMA kernel and CE backward load. [2026-07]

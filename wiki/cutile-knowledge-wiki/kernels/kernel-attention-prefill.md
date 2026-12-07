@@ -60,11 +60,11 @@ never touches global memory:
   the sparse dim is inferred from which index is a vector, not passed as a kwarg) issuing NUM_PAGES transactions
   instead of BLOCK_N token-level ones — replacing a `ct.cat` of per-page loads (B200, fmha_prefill_bsr).
 - **Tile shape vs register pressure.** `TILE_M x TILE_N` trades accumulator/register footprint against how
-  often KV is re-read and how well the diagonal is amortized. Config families are per-architecture: the fmha op's space
-  (`_fmha_autotune_configs` in `src/tilegym/ops/cutile/attention.py`) reaches 256x128 on sm100+ and got its
-  own sm90 64/128-tile set with `num_ctas=1`, occupancy=2; pre-sm90 caps the default
-  prefill tiles at 128x64 and its autotune branches pin `num_ctas=1` because CGA is
-  unsupported there.
+  often KV is re-read and how well the diagonal is amortized. Config families are per-architecture: in the
+  fmha op's space (`_fmha_autotune_configs` in `src/tilegym/ops/cutile/attention.py`), sm120/121 uses a
+  64x64 `num_ctas=1` branch, pre-sm90 caps tiles at 128x64 with `num_ctas=1` (CGA is unsupported there),
+  and the default `else` branch covers the remaining sm90/sm100+ architectures with 128x128 and 256x128
+  candidates (including one 256x128 `num_ctas=2` candidate).
 - **Grid fill at short/ragged sequences.** With few query tiles the grid underfills the GPU; the paged suite
   ships a longest-processing-time variant (`_prefill_attention_paged_lpt_kernel`, `fmha_prefill_bsr.py`) that
   reorders work for ragged batches, and occupancy is part of the autotune space rather than fixed.
@@ -80,10 +80,10 @@ never touches global memory:
 - **tech-copy-batching** — page-level gather TMA for multi-page KV tiles.
 - **tech-tile-size** — TILE_M/TILE_N selection per arch and per problem size; register-pressure ceiling on the
   fp32 accumulators.
-- Per-arch config families (sm80/sm90/sm100) keep occupancy and tile shape as the search dimensions;
-  `num_ctas` stays 1 everywhere except one 256x128 `num_ctas=2` sm100+ config in the fmha op's
-  space (`src/tilegym/ops/cutile/attention.py`); the sm90 and pre-sm90 spaces pin `num_ctas=1`.
-- **tech-occupancy** — swept over {1, 2, 4} jointly with tile shape; introduced with the paged prefill kernel's
+- Per-arch config branches in `src/tilegym/ops/cutile/attention.py` keep occupancy and tile shape as the
+  search dimensions: sm120/121 (64x64) and pre-sm90 (64x64/128x64) pin `num_ctas=1`, while the default
+  branch (sm90/sm100+) includes one 256x128 `num_ctas=2` candidate.
+- **tech-occupancy** — swept over {1, 2} jointly with tile shape; introduced with the paged prefill kernel's
   space.
 - **tech-softmax-max-elision** — the running max exists only to bound the exp2 argument; on
   range-proven inputs the elision rungs delete the per-tile rescale chain.

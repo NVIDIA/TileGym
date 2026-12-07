@@ -2,7 +2,7 @@
 id: silu-and-mul-gather
 kind: reference
 title: silu-and-mul-gather (code snapshot)
-summary: Frozen code snapshot (batch-1 mining, 2026-07); cited by: tech-epilogue-fusion
+summary: Frozen code snapshot (2026-11); cited by: tech-epilogue-fusion
 used_by: [tech-epilogue-fusion]
 ---
 
@@ -19,7 +19,7 @@ Snapshot from a production cuTile codebase — illustrative evidence, not canoni
     b_tile = ct.astype(b_tile, torch.float32)
 
     # Implement sigmoid for SiLU
-    denom = 1 + ct.exp(-a_tile)
+    denom = 1 + ct.exp2(ct.mul(-a_tile, _LOG2_E, flush_to_zero=True), flush_to_zero=True)
     sigmoid_a = ct.truediv(1.0, denom, flush_to_zero=True, rounding_mode=RMd.APPROX)
 
     # Perform SiLU(a) * b

@@ -76,6 +76,8 @@ result = ct.tune.exhaustive_search(
 
 - Silent occ=1 collapse: standalone repro, (512,256,64) f32-acc GEMM — 19 TF/s at occupancy=1 vs 969 TF/s control, values correct, no diagnostic. [2026-08, B200, cuda-tile 1.2.0, N=1 repro]
 - SMEM-cap silent no-op (byte-identical binary above ~half-SM footprint; TM=1 tiles unaffected) and post-edit optimum moves (three independent kernels) — previous measurements. [2026-07, B200, cuda-tile 1.2.0, N=2+3 kernels]
+
+- FLA linear-attention `chunk_fwd_o` (`src/tilegym/suites/fla/cutile/linear_attention_chunk.py`): previous ncu measurements on the `BK=BV=64` path — occupancy=4 drops regs 128 to 64 and lifts warps_active 19% to 39%, while the other tile path regresses +31% at occ=4 and stays at occ=2; `_o_kernel_for_tile` applies the occupancy=4 `replace_hints` variant only when `BK == BV == 64`. [2026-07, GB200 sm_100]
 - B200, liger softmax/rms_norm/fused_add_rms_norm: occupancy x num_worker_warps autotuned on first call, cached by (path, n_cols); documented spill-safe space for the exp2+APPROX softmax fwd: occ in [2,3,4], `nww=4` only — nww=8 or occ>=5 spills at large N. [2026-07]
 - liger rms_norm bwd: `num_worker_warps=8` selected when BLOCK_SIZE>=8192, fixing a register spill; previously measured -49% at c=16384. [2026-07, B200]
 - Other in-repo instances (B200/sm_100): RoPE occupancy autotuned over (1,7,9,12); grpo_loss per-batch static selection; liger dyt bwd nww=8; flashinfer decode/prefill spaces; rope_quantize_fp8 TOKENS_PER_BLOCK x occupancy. [2026-07]
