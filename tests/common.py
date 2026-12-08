@@ -21,7 +21,6 @@ from functools import wraps
 import pytest
 import torch
 
-from tilegym.backend.selector import get_tilecpp_nvcc_version
 from tilegym.benchmark import benchmark_cuda_graph
 from tilegym.benchmark import benchmark_eager
 
@@ -110,15 +109,6 @@ def skip_if_tileiras_cannot_scan_mma_accumulator(backend):
     version = get_tileiras_version()
     if version and version[:2] == (13, 5) and torch.cuda.get_device_capability()[0] in (8, 9, 12):
         pytest.skip("Known tileiras 13.5 issue with scans over an MMA accumulator")
-
-
-TILECPP_NVCC_KNOWN_ISSUE = "Known TileCpp issue with nvcc >= 13.5"
-
-
-@functools.cache
-def tilecpp_nvcc_has_known_issue():
-    """True when TileCpp compiles with nvcc >= 13.5, where some TileCpp kernels have a known issue."""
-    return (get_tilecpp_nvcc_version() or (0, 0)) >= (13, 5)
 
 
 # Consumer-Blackwell arches (sm120/sm121) have less device memory than the
