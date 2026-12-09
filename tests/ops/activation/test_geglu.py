@@ -132,6 +132,35 @@ class Test_GEGLU(common.PyTestCase):
         )
 
     @pytest.mark.parametrize(
+        "x_shape",
+        [
+            (8193, 8192),
+            (16385, 4096),
+        ],
+    )
+    @pytest.mark.parametrize("backend", _backends)
+    def test_op_large_rows_index(self, x_shape, backend):
+        try:
+            set_backend(backend)
+        except Exception as e:
+            pytest.skip(f"Backend is not supported: {e}")
+
+        self.setUp()
+        if torch.cuda.mem_get_info()[0] < 4 * 1024**3:
+            pytest.skip("Not enough free GPU memory")
+        device = torch.device("cuda")
+        x = torch.randn(x_shape, dtype=torch.float16, device=device).requires_grad_(True)
+        y = tilegym.ops.activation.geglu(x, -1, "none")
+        dy = 0.1 * torch.randn_like(y)
+        y.backward(dy)
+
+        x_ref = x.detach().float().requires_grad_(True)
+        y_ref = self.reference(x_ref, -1, "none")
+        y_ref.backward(dy.float())
+        torch.testing.assert_close(y.float(), y_ref, rtol=2e-3, atol=2e-3)
+        torch.testing.assert_close(x.grad.float(), x_ref.grad, rtol=2e-3, atol=2e-3)
+
+    @pytest.mark.parametrize(
         "x_shape,dim,dtype,approximate",
         [
             ((256, 64, 16, 128), 3, torch.float16, "none"),
