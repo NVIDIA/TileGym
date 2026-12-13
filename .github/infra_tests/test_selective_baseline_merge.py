@@ -97,6 +97,29 @@ def test_tracks_per_benchmark_regressions():
         print("✅ Per-benchmark regression tracking works")
 
 
+def test_same_benchmark_name_in_different_files():
+    baseline = {
+        "benchmarks": [
+            create_benchmark_result("softmax", "bench_softmax.py", [100.0, 200.0, 300.0]),
+            create_benchmark_result("softmax", "experimental/bench_softmax.py", [50.0, 100.0, 150.0]),
+        ]
+    }
+    current = {
+        "benchmarks": [
+            create_benchmark_result("softmax", "bench_softmax.py", [80.0, 160.0, 240.0]),
+            create_benchmark_result("softmax", "experimental/bench_softmax.py", [60.0, 120.0, 180.0]),
+        ]
+    }
+
+    checker = RegressionChecker()
+    result = checker.compare_all(current, baseline)
+
+    assert not result["no_regressions"]
+    assert result["has_improvements"]
+    assert len(checker.regressions) == len(checker.improvements) == 3
+    assert checker.benchmark_files_with_regressions == {"bench_softmax.py"}
+
+
 def test_report_includes_file_lists():
     """Test that regression report includes lists of files for selective updates."""
     with (
@@ -295,6 +318,7 @@ def test_merge_keeps_old_baseline_only_for_regressed_files():
 
 if __name__ == "__main__":
     test_tracks_per_benchmark_regressions()
+    test_same_benchmark_name_in_different_files()
     test_report_includes_file_lists()
     test_all_benchmarks_improve()
     test_all_benchmarks_regress()

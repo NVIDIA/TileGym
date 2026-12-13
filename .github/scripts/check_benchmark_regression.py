@@ -169,35 +169,22 @@ class RegressionChecker:
             - 'no_regressions': True if no regressions found
             - 'has_improvements': True if significant improvements found
         """
-        # Track which benchmark files contain which benchmarks (for selective updates)
-        current_benchmark_to_file = {}
+        # Different scripts may use the same benchmark name.
+        baseline_benchmarks = {}
+        if baseline_results:
+            for bench_file in baseline_results.get("benchmarks", []):
+                file_name = bench_file.get("benchmark_file", "unknown")
+                for bench in bench_file.get("benchmarks", []):
+                    baseline_benchmarks[file_name, bench["name"]] = bench
+
         for bench_file in current_results.get("benchmarks", []):
             file_name = bench_file.get("benchmark_file", "unknown")
             self.benchmark_files_checked.add(file_name)
             for bench in bench_file.get("benchmarks", []):
-                current_benchmark_to_file[bench["name"]] = file_name
-
-        current_benchmarks = {}
-        for bench_file in current_results.get("benchmarks", []):
-            for bench in bench_file.get("benchmarks", []):
-                current_benchmarks[bench["name"]] = bench
-
-        baseline_benchmarks = {}
-        if baseline_results:
-            for bench_file in baseline_results.get("benchmarks", []):
-                for bench in bench_file.get("benchmarks", []):
-                    baseline_benchmarks[bench["name"]] = bench
-
-        # Compare each benchmark and track files with regressions
-        for name, current_bench in current_benchmarks.items():
-            baseline_bench = baseline_benchmarks.get(name)
-            regressions_before = len(self.regressions)
-            self.compare_benchmark(current_bench, baseline_bench)
-
-            # If new regressions were found, mark this benchmark file
-            if len(self.regressions) > regressions_before:
-                file_name = current_benchmark_to_file.get(name)
-                if file_name:
+                baseline = baseline_benchmarks.get((file_name, bench["name"]))
+                regressions_before = len(self.regressions)
+                self.compare_benchmark(bench, baseline)
+                if len(self.regressions) > regressions_before:
                     self.benchmark_files_with_regressions.add(file_name)
 
         return {
