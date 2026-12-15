@@ -20,7 +20,7 @@ CUDNN_AVAILABLE = cudnn_prefill.CUDNN_AVAILABLE
 
 
 def _paged_attention_reference(
-    q, k_cache, v_cache, actual_seq_lens, actual_seq_offset, block_tables, scale, causal=True
+    q, k_cache, v_cache, actual_seq_lens, actual_seq_offset, block_tables, scale, causal=True, return_lse=False
 ):
     """Pure-PyTorch fp32 reference for paged GQA attention. Used to validate fp8 paths
     where cuDNN reference is unavailable (cuDNN frontend lacks fp8 support).
@@ -39,6 +39,7 @@ def _paged_attention_reference(
     v_f = v_cache.float()
 
     out = torch.zeros((total_tokens, num_qo_heads, head_dim_vo), dtype=torch.float32, device=device)
+    lse = torch.zeros((total_tokens, num_qo_heads), dtype=torch.float32, device=device) if return_lse else None
 
     for b in range(batch_size):
         seq_len = int(actual_seq_lens[b].item())
@@ -61,10 +62,12 @@ def _paged_attention_reference(
                 torch.ones(scores.shape[-2], scores.shape[-1], dtype=torch.bool, device=device), diagonal=1
             )
             scores = scores.masked_fill(mask, float("-inf"))
+        if return_lse:
+            lse[q_start:q_end] = torch.logsumexp(scores, dim=-1).transpose(0, 1)
         attn = torch.softmax(scores, dim=-1)
         out[q_start:q_end] = torch.bmm(attn, V_exp).transpose(0, 1)
 
-    return out
+    return (out, lse) if return_lse else out
 
 
 def _paged_decode_reference(q, k_cache, v_cache, actual_seq_lens, block_tables, qk_scale, v_scale=1.0):
@@ -97,7 +100,9 @@ def _paged_decode_reference(q, k_cache, v_cache, actual_seq_lens, block_tables, 
     return out
 
 
-def _ragged_attention_reference(q, k_cache, v_cache, actual_seq_lens, actual_seq_offset, scale, causal=True):
+def _ragged_attention_reference(
+    q, k_cache, v_cache, actual_seq_lens, actual_seq_offset, scale, causal=True, return_lse=False
+):
     """Pure-PyTorch fp32 reference for ragged GQA attention (no paged KV)."""
     device = q.device
     total_tokens, num_qo_heads, head_dim_qk = q.shape
@@ -110,6 +115,7 @@ def _ragged_attention_reference(q, k_cache, v_cache, actual_seq_lens, actual_seq
     v_f = v_cache.float()
 
     out = torch.zeros((total_tokens, num_qo_heads, head_dim_vo), dtype=torch.float32, device=device)
+    lse = torch.zeros((total_tokens, num_qo_heads), dtype=torch.float32, device=device) if return_lse else None
 
     for b in range(batch_size):
         seq_len = int(actual_seq_lens[b].item())
@@ -131,10 +137,12 @@ def _ragged_attention_reference(q, k_cache, v_cache, actual_seq_lens, actual_seq
                 query_positions = torch.arange(query_start, query_end, device=device)
                 mask = key_positions[None, :] > query_positions[:, None]
                 scores = scores.masked_fill(mask, float("-inf"))
+            if return_lse:
+                lse[start + query_start : start + query_end] = torch.logsumexp(scores, dim=-1).transpose(0, 1)
             attn = torch.softmax(scores, dim=-1)
             out[start + query_start : start + query_end] = torch.bmm(attn, V_exp).transpose(0, 1)
 
-    return out
+    return (out, lse) if return_lse else out
 
 
 def _mla_decode_reference(q, kv_cache, actual_seq_lens, block_tables, qk_scale, v_scale=1.0):
@@ -567,12 +575,12 @@ class Test_FlashInfer_PrefillRagged(common.PyTestCase):
                     rtol=rtol,
                     multiple_outputs=True,
                 )
-        elif dtype == torch.float8_e4m3fn and backend != "pytorch":
-            # cuDNN reference doesn't support fp8.
-            out = framework_fn()
-            if isinstance(out, (list, tuple)):
-                out = out[0]
-            ref_out = _ragged_attention_reference(
+        elif backend != "pytorch" and (dtype == torch.float8_e4m3fn or not CUDNN_AVAILABLE):
+            # Fall back to PyTorch fp32 reference for fp8 or when cuDNN is unavailable.
+            result = framework_fn()
+            check_lse = backend != "sota" and isinstance(result, (list, tuple)) and len(result) > 1
+            out = result[0] if isinstance(result, (list, tuple)) else result
+            ref = _ragged_attention_reference(
                 q,
                 k_cache,
                 v_cache,
@@ -580,10 +588,15 @@ class Test_FlashInfer_PrefillRagged(common.PyTestCase):
                 actual_seq_offset,
                 scale,
                 causal=True,
+                return_lse=check_lse,
             )
-            torch.testing.assert_close(out.float(), ref_out, atol=2e-1, rtol=3e-1)
-        elif backend != "pytorch" and not CUDNN_AVAILABLE:
-            warnings.warn("cuDNN not available, skipping correctness check")
+            atol, rtol = (2e-1, 3e-1) if dtype == torch.float8_e4m3fn else (1e-2, 2e-1)
+            if check_lse:
+                ref_out, ref_lse = ref
+                torch.testing.assert_close(out.float(), ref_out, atol=atol, rtol=rtol)
+                torch.testing.assert_close(result[1].float(), ref_lse, atol=atol, rtol=rtol)
+            else:
+                torch.testing.assert_close(out.float(), ref, atol=atol, rtol=rtol)
 
 
 def get_decoding_problem_configs(quick_run=False, full_run=False):
