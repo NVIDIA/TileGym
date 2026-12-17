@@ -64,14 +64,17 @@ def _compute_bid(tile_id, num_bid_in_group, num_bid_m, GROUP_SIZE_M):
     return bid_m, bid_n
 
 
-def _matmul_autotune_configs(dtype):
+def _matmul_autotune_configs(dtype, trans_a, trans_b):
     """
     Iterator of autotune configurations for matmul kernel.
     """
     gpu_capability = torch.cuda.get_device_capability()
 
     if dtype == torch.float64 and gpu_capability in _FP64_MATMUL_CONFIGS:
-        for TILE_M, TILE_N, TILE_K, num_ctas, occupancy in _FP64_MATMUL_CONFIGS[gpu_capability]:
+        specs = _FP64_MATMUL_CONFIGS[gpu_capability]
+        if gpu_capability == (10, 0) and trans_a and trans_b:
+            specs += ((64, 64, 32, 1, 2),)
+        for TILE_M, TILE_N, TILE_K, num_ctas, occupancy in specs:
             yield SimpleNamespace(
                 TILE_SIZE_M=TILE_M,
                 TILE_SIZE_N=TILE_N,
@@ -419,7 +422,7 @@ def _cutile_autotune_matmul(stream, a, b, c, trans_a, trans_b):
     K = a.shape[0] if trans_a else a.shape[1]
     cache_key = (M, N, K, trans_a, trans_b, a.dtype, str(a.device))
     if cache_key not in _matmul_tune_cache:
-        configs = list(_matmul_autotune_configs(a.dtype))
+        configs = list(_matmul_autotune_configs(a.dtype, trans_a, trans_b))
         if is_autotune_disabled():
             configs = configs[:1]
         with ct.compiler_timeout(30):
