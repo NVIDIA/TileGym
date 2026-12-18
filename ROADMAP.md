@@ -16,10 +16,10 @@ their own namespace (`tilegym.suites.*`) and are tracked in §1.3 instead.
 
 | Category | Operator | Forward | Backward |
 |---|---|---|---|
-| Linear Algebra | Batch MatMul (BMM) | ✅ Available | 📅 Planned |
+| Linear Algebra | Batch MatMul (BMM) | ✅ Available | 🧪 Experimental |
 | Linear Algebra | FP8 Quantized MatMul | ✅ Available | N/A |
 | Linear Algebra | Grouped GEMM | ✅ Available | N/A |
-| Linear Algebra | MatMul | ✅ Available | 📅 Planned |
+| Linear Algebra | MatMul | ✅ Available | 🧪 Experimental |
 | Linear Algebra | Split-K Reduction | ✅ Available | N/A |
 | Attention | Attention | ✅ Available | 🧪 Experimental |
 | Attention | Attention Sink | ✅ Available | N/A |
