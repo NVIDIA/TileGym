@@ -55,6 +55,7 @@ if is_backend_available("cutile"):
     from .chunk_gated_delta_rule import chunk_gated_delta_rule
     from .experimental import mhc
     from .experimental import sparse_mla
+    from .experimental import squares
     from .experimental import swa_attention
     from .experimental.fused_linear_cross_entropy import fused_linear_cross_entropy
     from .experimental.mhc import mhc_apply_residual
@@ -62,6 +63,7 @@ if is_backend_available("cutile"):
     from .experimental.mhc import mhc_sinkhorn
     from .experimental.nvfp4_quantize import tile_nvfp4_quantize
     from .experimental.sparse_mla import tile_sparse_mla
+    from .experimental.squares import squares
     from .experimental.swa_attention import tile_swa_attention
     from .fft import fft
     from .flash_decode import fmha_decode
@@ -109,6 +111,7 @@ if is_backend_available("cutile"):
         "silu_and_mul",
         "dropout",
         "softmax",
+        "squares",
         "mla_decoding_split_kv",
         "cat",
         "cat_cutile",
