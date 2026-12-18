@@ -97,8 +97,8 @@ class Test_MOE(common.PyTestCase):
         if not torch.cuda.is_available():
             pytest.skip("CUDA not available")
 
-        if arch == "sm80" and dtype == torch.float8_e4m3fn:
-            pytest.skip("Skip on sm80: don't support float8.")
+        if not common.supports_fp8(arch) and dtype == torch.float8_e4m3fn:
+            pytest.skip(f"float8 needs sm89 or later, got {arch}.")
         if backend == "cutile" and dtype == torch.float8_e4m3fn:
             pytest.skip("cutile haven't support it")
 

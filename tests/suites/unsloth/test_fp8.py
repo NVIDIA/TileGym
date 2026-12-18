@@ -56,8 +56,8 @@ class Test_Unsloth_WeightDequant(common.PyTestCase):
         else:
             pytest.skip(f"Backend {framework} is not available")
 
-        if arch == "sm80":
-            pytest.skip("FP8 is not supported on sm80 (Ampere).")
+        if not common.supports_fp8(arch):
+            pytest.skip(f"FP8 needs sm89 or later, got {arch}.")
 
         torch.manual_seed(42)
         x_f32 = torch.randn(M, N, device=DEVICE)
@@ -114,8 +114,8 @@ class Test_Unsloth_ActQuant(common.PyTestCase):
         else:
             pytest.skip(f"Backend {framework} is not available")
 
-        if arch == "sm80":
-            pytest.skip("FP8 is not supported on sm80 (Ampere).")
+        if not common.supports_fp8(arch):
+            pytest.skip(f"FP8 needs sm89 or later, got {arch}.")
 
         torch.manual_seed(42)
         x = torch.randn(*shape, dtype=torch.bfloat16, device=DEVICE)
@@ -141,8 +141,8 @@ class Test_Unsloth_ActQuant(common.PyTestCase):
         else:
             pytest.skip(f"Backend {framework} is not available")
 
-        if arch == "sm80":
-            pytest.skip("FP8 is not supported on sm80 (Ampere).")
+        if not common.supports_fp8(arch):
+            pytest.skip(f"FP8 needs sm89 or later, got {arch}.")
 
         torch.manual_seed(42)
         x = torch.randn(*shape, dtype=torch.bfloat16, device=DEVICE)
@@ -207,8 +207,8 @@ class Test_Unsloth_W8A8_FP8_Matmul(common.PyTestCase):
         else:
             pytest.skip(f"Backend {framework} is not available")
 
-        if arch == "sm80":
-            pytest.skip("FP8 is not supported on sm80 (Ampere).")
+        if not common.supports_fp8(arch):
+            pytest.skip(f"FP8 needs sm89 or later, got {arch}.")
 
         torch.manual_seed(42)
         block_n, block_k = block_size
