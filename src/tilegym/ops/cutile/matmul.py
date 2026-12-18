@@ -8,6 +8,7 @@ from types import SimpleNamespace
 import cuda.tile as ct
 import torch
 from cuda.tile.tune import exhaustive_search
+from torch.autograd.function import once_differentiable
 
 from tilegym.autotune import is_autotune_disabled
 from tilegym.backend import register_impl
@@ -514,19 +515,7 @@ def _cutile_autotune_static_persistent_matmul(stream, a, b, c, M, N, K, trans_a,
     return c
 
 
-@register_impl("matmul", backend="cutile")
-def matmul(
-    a: torch.Tensor,
-    b: torch.Tensor,
-    trans_a=False,
-    trans_b=False,
-    static_persistent=None,
-    use_tma=False,
-    **kwargs,
-):
-    if static_persistent is None:
-        static_persistent = False
-
+def _matmul_fwd(a, b, trans_a, trans_b, static_persistent):
     # Get matrix dimensions
     if trans_a:
         K, M = a.shape
@@ -547,3 +536,78 @@ def matmul(
     else:
         _cutile_autotune_matmul(stream, a, b, c, trans_a, trans_b)
     return c
+
+
+def _stored_layout(t):
+    # Returns (s, transposed) with t == s.T when transposed. A gradient that arrives as a
+    # transposed view is then passed to the kernel through its transpose flag, not copied.
+    if t.is_contiguous():
+        return t, False
+    if t.t().is_contiguous():
+        return t.t(), True
+    return t.contiguous(), False
+
+
+class _MatmulFunction(torch.autograd.Function):
+    # C = op(A) @ op(B), where op(A) is A, or A.T when A is stored as (K, M) (trans_a).
+    # The backward reuses the forward kernels with transpose flags, so no operand is copied:
+    #   dop(A) = dC @ op(B).T   and   dop(B) = op(A).T @ dC
+    # When A or B is stored transposed, its gradient is the transpose of these, computed
+    # directly in the stored layout.
+    # The backward is not differentiable itself (first-order gradients only), so
+    # once_differentiable makes double backward raise instead of returning wrong values.
+
+    @staticmethod
+    def forward(ctx, a, b, trans_a, trans_b, static_persistent):
+        ctx.save_for_backward(a, b)
+        ctx.trans_a = trans_a
+        ctx.trans_b = trans_b
+        ctx.static_persistent = static_persistent
+        return _matmul_fwd(a, b, trans_a, trans_b, static_persistent)
+
+    @staticmethod
+    @once_differentiable
+    def backward(ctx, dc):
+        a, b = ctx.saved_tensors
+        trans_a = ctx.trans_a
+        trans_b = ctx.trans_b
+        static_persistent = ctx.static_persistent
+        # dC == g.T when g_t
+        g, g_t = _stored_layout(dc)
+        da = None
+        db = None
+        if ctx.needs_input_grad[0]:
+            if trans_a:
+                # A is stored as (K, M): dA = op(B) @ dC.T
+                da = _matmul_fwd(b, g, trans_b, not g_t, static_persistent)
+            else:
+                # dA = dC @ op(B).T
+                da = _matmul_fwd(g, b, g_t, not trans_b, static_persistent)
+        if ctx.needs_input_grad[1]:
+            if trans_b:
+                # B is stored as (N, K): dB = dC.T @ op(A)
+                db = _matmul_fwd(g, a, not g_t, trans_a, static_persistent)
+            else:
+                # dB = op(A).T @ dC
+                db = _matmul_fwd(a, g, not trans_a, g_t, static_persistent)
+        return da, db, None, None, None
+
+
+@register_impl("matmul", backend="cutile")
+def matmul(
+    a: torch.Tensor,
+    b: torch.Tensor,
+    trans_a=False,
+    trans_b=False,
+    static_persistent=None,
+    use_tma=False,
+    **kwargs,
+):
+    if static_persistent is None:
+        static_persistent = False
+    trans_a = bool(trans_a)
+    trans_b = bool(trans_b)
+
+    if torch.is_grad_enabled() and (a.requires_grad or b.requires_grad):
+        return _MatmulFunction.apply(a, b, trans_a, trans_b, static_persistent)
+    return _matmul_fwd(a, b, trans_a, trans_b, static_persistent)
