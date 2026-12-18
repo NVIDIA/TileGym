@@ -2,12 +2,28 @@
 #
 # SPDX-License-Identifier: MIT
 
+import importlib
+
 import pytest
 import torch
 
 import tilegym
 
 from ... import common
+
+
+@pytest.fixture(autouse=True)
+def _one_bmm_config(monkeypatch):
+    # The persistent bmm kernel takes M, N and K as compile-time constants, so every new shape
+    # compiles all autotune configs, and one backward adds two new shapes (dA and dB). That
+    # makes each case take minutes. These tests check the gradients, which do not depend on
+    # the tile config (test_bmm.py covers the configs), so use the first config only.
+    if not tilegym.is_backend_available("cutile"):
+        return
+    bmm_mod = importlib.import_module("tilegym.ops.cutile.bmm")
+    first = next(iter(bmm_mod._bmm_autotune_configs()))
+    monkeypatch.setattr(bmm_mod, "_bmm_autotune_configs", lambda: iter([first]))
+    monkeypatch.setattr(bmm_mod, "_bmm_tune_cache", {})
 
 
 def _make_inputs(q, m, n, k, transpose_a, transpose_b, dtype, requires_grad_a=True, requires_grad_b=True):

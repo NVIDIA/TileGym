@@ -33,7 +33,8 @@ def create_benchmark_config(batch_size, transpose_a, transpose_b, datatype):
     dtype_name = str(datatype).split(".")[-1]
     return triton.testing.Benchmark(
         x_names=["M", "N", "K"],
-        x_vals=[2**i for i in range(9, 13)],
+        # bmm compiles one kernel per (M, N, K) for every autotune config, so keep the sizes few
+        x_vals=[1024, 2048, 4096],
         line_arg="backend",
         line_vals=list(backends),
         line_names=list(names),
@@ -55,7 +56,7 @@ def create_benchmark_config(batch_size, transpose_a, transpose_b, datatype):
         create_benchmark_config(batch_size, transpose_a, transpose_b, datatype)
         for batch_size in [8]
         for transpose_a, transpose_b in [(False, False), (False, True)]
-        for datatype in [torch.bfloat16, torch.float16]
+        for datatype in [torch.bfloat16]
     ]
 )
 def bench_bmm_backward(M, N, K, batch_size, transpose_a, transpose_b, backend, datatype):
