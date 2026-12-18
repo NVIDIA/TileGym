@@ -160,3 +160,22 @@ class Test_MLADecodingSplitKV(common.PyTestCase):
 
         result = common.benchmark_framework(framework, framework_fn)
         record_property("benchmark", result)
+
+
+@pytest.mark.parametrize("batch, seq_len", [(32, 16384), (32, 16385), (64, 32768)])
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+def test_large_batch_auto_split(batch, seq_len, dtype):
+    """Automatic splits preserve FP16/BF16 results, including a partial last tile."""
+    if not torch.cuda.is_available() or not is_backend_available("cutile"):
+        pytest.skip("cuTile CUDA backend required")
+    if torch.cuda.get_device_capability()[0] != 10:
+        pytest.skip("SM10x automatic split policy regression")
+    torch.manual_seed(923)
+    b, h, d, r = batch, 16, 512, 64
+    make = lambda *shape: torch.randn(shape, device="cuda", dtype=dtype)
+    q, qr, kv, kr = make(b, h, d), make(b, h, r), make(b, seq_len, d), make(b, seq_len, r)
+    scale = 192**-0.5
+    actual = tilegym.ops.mla_decoding_split_kv(q, qr, kv, kr, scale, backend="cutile")
+    expected = Test_MLADecodingSplitKV.reference(q, qr, kv, kr, scale, compute_dtype=torch.float32)
+    tol = 0.025 if dtype == torch.bfloat16 else 0.003
+    torch.testing.assert_close(actual, expected, atol=tol, rtol=tol)
