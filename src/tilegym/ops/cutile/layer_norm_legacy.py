@@ -11,6 +11,7 @@ from cuda.tile.tune import exhaustive_search
 from tilegym.autotune import is_autotune_enabled
 from tilegym.backend import register_impl
 
+from .layer_norm import _layer_norm_bwd
 from .utils import next_power_of_2
 
 # Module-level tune cache: (N, D, BLOCK_D, IS_SWISH, TRAINING, COMPUTE_MEAN_AND_RSTD, dtype, device) -> (best_cfg, tuned_kernel)
@@ -249,7 +250,26 @@ class _LayerNorm(torch.autograd.Function):
 
     @staticmethod
     def backward(ctx, dy):
-        raise NotImplementedError("LayerNorm backward is not implemented for this backend")
+        x, weight, bias, mean, rstd = ctx.saved_tensors
+        # The forward normalizes each row over the last dimension, which is the W == 1 case of
+        # the cuTile layer_norm backward, so reuse its kernels.
+        x = x.contiguous()
+        C = x.shape[-1]
+        dx, dw, db = _layer_norm_bwd(
+            x,
+            dy.contiguous(),
+            weight,
+            bias,
+            mean,
+            rstd,
+            x.numel() // C,
+            C,
+            1,
+            ctx.weight_shift,
+            ctx.needs_input_grad[2],
+            ctx.needs_input_grad[3],
+        )
+        return dx, None, dw, db, None, None
 
 
 def _persistent_layer_norm_autotune_base(
