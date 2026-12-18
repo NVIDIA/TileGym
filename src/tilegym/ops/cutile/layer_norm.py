@@ -827,146 +827,168 @@ class _LayerNorm(torch.autograd.Function):
     @staticmethod
     def backward(ctx, dy):
         x, weight, bias, mean, rstd = ctx.saved_tensors
-        start_dim, end_dim = ctx.start_dim, ctx.end_dim
-        weight_shift = ctx.weight_shift
+        N, C, W = _squash_axis(x, ctx.start_dim, ctx.end_dim).shape
+        dx, dw, db = _layer_norm_bwd(
+            x,
+            dy.contiguous(),
+            weight,
+            bias,
+            mean,
+            rstd,
+            N,
+            C,
+            W,
+            ctx.weight_shift,
+            ctx.needs_input_grad[3],
+            ctx.needs_input_grad[4],
+        )
+        return dx, None, None, dw, db, None, None
 
-        dy = dy.contiguous()
-        dx = torch.empty_like(x)
-        x_squashed = _squash_axis(x, start_dim, end_dim)
-        N, C, W = x_squashed.shape
-        dy_squashed = dy.view(N, C, W)
-        dx_squashed = dx.view(N, C, W)
-        w_flat = weight.reshape(-1)
-        cfg, num_sms = _bwd_config(x.get_device())
-        stream = torch.cuda.current_stream()
-        need_dwdb = ctx.needs_input_grad[3] or ctx.needs_input_grad[4]
 
-        if W == 1 and next_power_of_2(C) <= cfg["rows_max_tile_n"]:
-            # whole rows fit in one tile: one kernel for dx, dw and db
-            TILE_N = next_power_of_2(C)
-            TILE_M = max(1, cfg["rows_tile_elems"] // TILE_N)
-            grid = (min(cfg["rows_grid_per_sm"] * num_sms, (N + TILE_M - 1) // TILE_M),)
-            dwdb = torch.zeros((2, TILE_N), dtype=torch.float32, device=x.device)
+def _layer_norm_bwd(x, dy, weight, bias, mean, rstd, N, C, W, weight_shift, need_dw, need_db):
+    """
+    Backward of y = (x - mean) * rstd * (weight + weight_shift) + bias, normalized over C of the
+    (N, C, W) view of x. Also used by the cuTile layer_norm_legacy backward (W == 1).
+
+    x and dy must be contiguous; mean and rstd hold the N * W fp32 statistics of the forward.
+    Returns (dx, dw, db), with dw / db None where not needed.
+    """
+    dx = torch.empty_like(x)
+    x_squashed = x.view(N, C, W)
+    dy_squashed = dy.view(N, C, W)
+    dx_squashed = dx.view(N, C, W)
+    mean = mean.view(N, W)
+    rstd = rstd.view(N, W)
+    w_flat = weight.reshape(-1)
+    cfg, num_sms = _bwd_config(x.get_device())
+    stream = torch.cuda.current_stream()
+    need_dwdb = need_dw or need_db
+
+    if W == 1 and next_power_of_2(C) <= cfg["rows_max_tile_n"]:
+        # whole rows fit in one tile: one kernel for dx, dw and db
+        TILE_N = next_power_of_2(C)
+        TILE_M = max(1, cfg["rows_tile_elems"] // TILE_N)
+        grid = (min(cfg["rows_grid_per_sm"] * num_sms, (N + TILE_M - 1) // TILE_M),)
+        dwdb = torch.zeros((2, TILE_N), dtype=torch.float32, device=x.device)
+        ct.launch(
+            stream,
+            grid,
+            _layer_norm_bwd_rows_kernel,
+            (
+                dx_squashed.view(N, C),
+                dy_squashed.view(N, C),
+                x_squashed.view(N, C),
+                w_flat,
+                mean.view(N),
+                rstd.view(N),
+                dwdb[0],
+                dwdb[1],
+                C,
+                weight_shift,
+                TILE_M,
+                TILE_N,
+            ),
+        )
+    elif W == 1:
+        # long rows: chunked dx kernel, then a separate dw/db kernel
+        if cfg["long_dx_occupancy2"]:
+            long_dx_kernel = _layer_norm_bwd_long_rows_dx_kernel_occ2
+        else:
+            long_dx_kernel = _layer_norm_bwd_long_rows_dx_kernel
+        ct.launch(
+            stream,
+            (N,),
+            long_dx_kernel,
+            (
+                dx_squashed.view(N, C),
+                dy_squashed.view(N, C),
+                x_squashed.view(N, C),
+                w_flat,
+                mean.view(N),
+                rstd.view(N),
+                C,
+                weight_shift,
+                cfg["long_dx_block_c"] if C <= 12288 else cfg["long_dx_block_c_wide"],
+            ),
+        )
+        TILE_M, TILE_N = cfg["long_dwdb_tile"]
+        num_c_tiles = (C + TILE_N - 1) // TILE_N
+        dwdb = torch.zeros((2, num_c_tiles * TILE_N), dtype=torch.float32, device=x.device)
+        if need_dwdb:
+            num_row_tiles = (N + TILE_M - 1) // TILE_M
+            num_splits = max(1, min(num_row_tiles, (cfg["long_dwdb_splits_per_sm"] * num_sms) // num_c_tiles))
             ct.launch(
                 stream,
-                grid,
-                _layer_norm_bwd_rows_kernel,
+                (num_c_tiles, num_splits),
+                _layer_norm_bwd_long_rows_dwdb_kernel,
                 (
-                    dx_squashed.view(N, C),
                     dy_squashed.view(N, C),
                     x_squashed.view(N, C),
-                    w_flat,
                     mean.view(N),
                     rstd.view(N),
                     dwdb[0],
                     dwdb[1],
-                    C,
-                    weight_shift,
                     TILE_M,
                     TILE_N,
                 ),
             )
-        elif W == 1:
-            # long rows: chunked dx kernel, then a separate dw/db kernel
-            if cfg["long_dx_occupancy2"]:
-                long_dx_kernel = _layer_norm_bwd_long_rows_dx_kernel_occ2
-            else:
-                long_dx_kernel = _layer_norm_bwd_long_rows_dx_kernel
+    else:
+        # general (N, C, W) layout
+        BLOCK_SIZE_W = min(next_power_of_2(W), 128)
+        BLOCK_SIZE_C = min(next_power_of_2(C), max(1, cfg["ncw_dx_tile_elems"] // BLOCK_SIZE_W))
+        num_w_tiles = (W + BLOCK_SIZE_W - 1) // BLOCK_SIZE_W
+        ct.launch(
+            stream,
+            (N * num_w_tiles,),
+            _layer_norm_bwd_dx_kernel,
+            (
+                dx_squashed,
+                dy_squashed,
+                x_squashed,
+                w_flat,
+                mean,
+                rstd,
+                C,
+                weight_shift,
+                BLOCK_SIZE_C,
+                BLOCK_SIZE_W,
+            ),
+        )
+
+        BLOCK_SIZE_C = min(next_power_of_2(C), cfg["ncw_dwdb_block_c"])
+        num_c_tiles = (C + BLOCK_SIZE_C - 1) // BLOCK_SIZE_C
+        dwdb = torch.zeros((2, num_c_tiles * BLOCK_SIZE_C), dtype=torch.float32, device=x.device)
+        if need_dwdb:
+            num_splits = max(1, min(N * num_w_tiles, (cfg["ncw_dwdb_splits_per_sm"] * num_sms) // num_c_tiles))
             ct.launch(
                 stream,
-                (N,),
-                long_dx_kernel,
+                (num_c_tiles, num_splits),
+                _layer_norm_bwd_dwdb_kernel,
                 (
-                    dx_squashed.view(N, C),
-                    dy_squashed.view(N, C),
-                    x_squashed.view(N, C),
-                    w_flat,
-                    mean.view(N),
-                    rstd.view(N),
-                    C,
-                    weight_shift,
-                    cfg["long_dx_block_c"] if C <= 12288 else cfg["long_dx_block_c_wide"],
-                ),
-            )
-            TILE_M, TILE_N = cfg["long_dwdb_tile"]
-            num_c_tiles = (C + TILE_N - 1) // TILE_N
-            dwdb = torch.zeros((2, num_c_tiles * TILE_N), dtype=torch.float32, device=x.device)
-            if need_dwdb:
-                num_row_tiles = (N + TILE_M - 1) // TILE_M
-                num_splits = max(1, min(num_row_tiles, (cfg["long_dwdb_splits_per_sm"] * num_sms) // num_c_tiles))
-                ct.launch(
-                    stream,
-                    (num_c_tiles, num_splits),
-                    _layer_norm_bwd_long_rows_dwdb_kernel,
-                    (
-                        dy_squashed.view(N, C),
-                        x_squashed.view(N, C),
-                        mean.view(N),
-                        rstd.view(N),
-                        dwdb[0],
-                        dwdb[1],
-                        TILE_M,
-                        TILE_N,
-                    ),
-                )
-        else:
-            # general (N, C, W) layout
-            BLOCK_SIZE_W = min(next_power_of_2(W), 128)
-            BLOCK_SIZE_C = min(next_power_of_2(C), max(1, cfg["ncw_dx_tile_elems"] // BLOCK_SIZE_W))
-            num_w_tiles = (W + BLOCK_SIZE_W - 1) // BLOCK_SIZE_W
-            ct.launch(
-                stream,
-                (N * num_w_tiles,),
-                _layer_norm_bwd_dx_kernel,
-                (
-                    dx_squashed,
                     dy_squashed,
                     x_squashed,
-                    w_flat,
                     mean,
                     rstd,
-                    C,
-                    weight_shift,
+                    dwdb[0],
+                    dwdb[1],
                     BLOCK_SIZE_C,
                     BLOCK_SIZE_W,
                 ),
             )
 
-            BLOCK_SIZE_C = min(next_power_of_2(C), cfg["ncw_dwdb_block_c"])
-            num_c_tiles = (C + BLOCK_SIZE_C - 1) // BLOCK_SIZE_C
-            dwdb = torch.zeros((2, num_c_tiles * BLOCK_SIZE_C), dtype=torch.float32, device=x.device)
-            if need_dwdb:
-                num_splits = max(1, min(N * num_w_tiles, (cfg["ncw_dwdb_splits_per_sm"] * num_sms) // num_c_tiles))
-                ct.launch(
-                    stream,
-                    (num_c_tiles, num_splits),
-                    _layer_norm_bwd_dwdb_kernel,
-                    (
-                        dy_squashed,
-                        x_squashed,
-                        mean,
-                        rstd,
-                        dwdb[0],
-                        dwdb[1],
-                        BLOCK_SIZE_C,
-                        BLOCK_SIZE_W,
-                    ),
-                )
-
-        # cast dw and db straight from the fp32 sums to their own dtypes
-        need_dw, need_db = ctx.needs_input_grad[3], ctx.needs_input_grad[4]
-        dw = None
-        db = None
-        if need_dw and need_db and weight.dtype == bias.dtype:
-            dwdb = dwdb[:, :C].to(weight.dtype)
-            dw = dwdb[0].view(weight.shape)
-            db = dwdb[1].view(bias.shape)
-        else:
-            if need_dw:
-                dw = dwdb[0, :C].to(weight.dtype).view(weight.shape)
-            if need_db:
-                db = dwdb[1, :C].to(bias.dtype).view(bias.shape)
-        return dx, None, None, dw, db, None, None
+    # cast dw and db straight from the fp32 sums to their own dtypes
+    dw = None
+    db = None
+    if need_dw and need_db and weight.dtype == bias.dtype:
+        dwdb = dwdb[:, :C].to(weight.dtype)
+        dw = dwdb[0].view(weight.shape)
+        db = dwdb[1].view(bias.shape)
+    else:
+        if need_dw:
+            dw = dwdb[0, :C].to(weight.dtype).view(weight.shape)
+        if need_db:
+            db = dwdb[1, :C].to(bias.dtype).view(bias.shape)
+    return dx, dw, db
 
 
 @register_impl("layer_norm", backend="cutile")
