@@ -7,6 +7,7 @@ from types import SimpleNamespace
 import cuda.tile as ct
 import torch
 from cuda.tile.tune import exhaustive_search
+from torch.autograd.function import once_differentiable
 
 from tilegym.autotune import is_autotune_enabled
 from tilegym.backend import register_impl
@@ -249,8 +250,10 @@ class _LayerNorm(torch.autograd.Function):
         return y
 
     @staticmethod
+    @once_differentiable
     def backward(ctx, dy):
         x, weight, bias, mean, rstd = ctx.saved_tensors
+        # First-order gradients only.
         # The forward normalizes each row over the last dimension, which is the W == 1 case of
         # the cuTile layer_norm backward, so reuse its kernels.
         x = x.contiguous()

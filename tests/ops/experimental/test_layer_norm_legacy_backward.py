@@ -106,3 +106,26 @@ class Test_LayerNormLegacyBackward(common.PyTestCase):
         torch.testing.assert_close(dx.float(), dx_r, rtol=1e-2, atol=5e-2)
         torch.testing.assert_close(dw.float(), dw_r, rtol=1e-2, atol=5e-2)
         torch.testing.assert_close(db.float(), db_r, rtol=1e-2, atol=5e-2)
+
+    @pytest.mark.parametrize("backend", _backends)
+    def test_op_backward_mixed_dtypes(self, backend):
+        # fp16 weight with fp32 bias: db must be cast straight from fp32, not through fp16
+        if tilegym.is_backend_available(backend):
+            tilegym.set_backend(backend)
+        else:
+            pytest.skip(f"Backend {backend} is not available")
+        self.setUp()
+        torch.manual_seed(0)
+        x = torch.randn((8192, 256), dtype=torch.float16, device="cuda", requires_grad=True)
+        weight = torch.randn((256,), dtype=torch.float16, device="cuda", requires_grad=True)
+        bias = torch.randn((256,), dtype=torch.float32, device="cuda", requires_grad=True)
+        dy = torch.full((8192, 256), 10.0, dtype=torch.float16, device="cuda")
+        tilegym.ops.layer_norm_legacy(x, (256,), weight, bias, 1e-5, 0.0).backward(dy)
+        dx_r, dw_r, db_r = _reference_grads(x, weight, bias, dy, 1e-5, 0.0)
+
+        assert weight.grad.dtype == torch.float16
+        assert bias.grad.dtype == torch.float32
+        # each db entry is 8192 * 10 = 81920, more than fp16 can hold
+        torch.testing.assert_close(bias.grad, db_r, rtol=1e-5, atol=1e-3)
+        torch.testing.assert_close(weight.grad.float(), dw_r, rtol=1e-2, atol=1.0)
+        torch.testing.assert_close(x.grad.float(), dx_r, rtol=1e-2, atol=1e-2)
