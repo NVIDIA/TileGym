@@ -26,6 +26,7 @@ def _squares_fwd(x, out):
     if out is None:
         out = torch.empty_like(x, memory_format=torch.contiguous_format)
     else:
+        assert out.device == x.device, f"out is on {out.device}, expected {x.device}"
         assert out.shape == x.shape, f"out has shape {tuple(out.shape)}, expected {tuple(x.shape)}"
         assert out.dtype == x.dtype, f"out has dtype {out.dtype}, expected {x.dtype}"
         assert out.is_contiguous(), "out must be contiguous"

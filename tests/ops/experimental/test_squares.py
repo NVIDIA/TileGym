@@ -64,6 +64,8 @@ class Test_Squares(common.PyTestCase):
         y = tilegym.ops.squares(x, out=out)
         assert y.data_ptr() == out.data_ptr()
         torch.testing.assert_close(out, torch.square(x), rtol=0, atol=0)
+        with pytest.raises(AssertionError):
+            tilegym.ops.squares(x, out=torch.empty(x.shape, dtype=x.dtype))  # out on the CPU
 
     @pytest.mark.parametrize("backend", _backends)
     def test_op_special_values(self, backend):
