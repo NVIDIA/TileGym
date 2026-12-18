@@ -8,6 +8,7 @@ from types import SimpleNamespace
 import cuda.tile as ct
 import torch
 from cuda.tile.tune import exhaustive_search
+from torch.autograd.function import once_differentiable
 
 from tilegym.autotune import is_autotune_disabled
 from tilegym.backend import register_impl
@@ -553,6 +554,8 @@ class _MatmulFunction(torch.autograd.Function):
     #   dop(A) = dC @ op(B).T   and   dop(B) = op(A).T @ dC
     # When A or B is stored transposed, its gradient is the transpose of these, computed
     # directly in the stored layout.
+    # The backward is not differentiable itself (first-order gradients only), so
+    # once_differentiable makes double backward raise instead of returning wrong values.
 
     @staticmethod
     def forward(ctx, a, b, trans_a, trans_b, static_persistent):
@@ -563,6 +566,7 @@ class _MatmulFunction(torch.autograd.Function):
         return _matmul_fwd(a, b, trans_a, trans_b, static_persistent)
 
     @staticmethod
+    @once_differentiable
     def backward(ctx, dc):
         a, b = ctx.saved_tensors
         trans_a = ctx.trans_a

@@ -7,7 +7,7 @@ import torch
 
 import tilegym
 
-from .. import common
+from ... import common
 
 
 def _make_inputs(m, n, k, trans_a, trans_b, dtype, requires_grad_a=True, requires_grad_b=True):
@@ -143,3 +143,18 @@ class Test_MatmulBackward(common.PyTestCase):
             c = tilegym.ops.matmul(a, b)
         assert not c.requires_grad
         assert c.grad_fn is None
+
+    @pytest.mark.parametrize("backend", _backends)
+    def test_op_double_backward_raises(self, backend):
+        # first-order gradients only: a second backward through the gradient must raise, not
+        # return wrong values
+        if tilegym.is_backend_available(backend):
+            tilegym.set_backend(backend)
+        else:
+            pytest.skip(f"Backend {backend} is not available")
+        self.setUp()
+        a, b = _make_inputs(128, 128, 128, False, False, torch.float16)
+        c = tilegym.ops.matmul(a, b)
+        (da,) = torch.autograd.grad((c * c).sum(), a, create_graph=True)
+        with pytest.raises(RuntimeError):
+            da.sum().backward()

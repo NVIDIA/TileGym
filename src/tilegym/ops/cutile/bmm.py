@@ -8,6 +8,7 @@ from types import SimpleNamespace
 import cuda.tile as ct
 import torch
 from cuda.tile.tune import exhaustive_search
+from torch.autograd.function import once_differentiable
 
 from tilegym.backend import register_impl
 
@@ -358,6 +359,8 @@ class _BMMFunction(torch.autograd.Function):
     #   dop(A) = dC @ op(B).T   and   dop(B) = op(A).T @ dC
     # The backward always uses the static persistent kernel, since the non-persistent
     # kernel does not take transposed operands.
+    # The backward is not differentiable itself (first-order gradients only), so
+    # once_differentiable makes double backward raise instead of returning wrong values.
 
     @staticmethod
     def forward(ctx, a, b, transpose_a, transpose_b, static_persistent, kernel_configs):
@@ -367,6 +370,7 @@ class _BMMFunction(torch.autograd.Function):
         return _bmm_fwd(a, b, transpose_a, transpose_b, static_persistent, kernel_configs)
 
     @staticmethod
+    @once_differentiable
     def backward(ctx, dc):
         a, b = ctx.saved_tensors
         transpose_a = ctx.transpose_a
