@@ -146,21 +146,35 @@ class Test_LayerNormBackward(common.PyTestCase):
         torch.testing.assert_close(weight.grad.float(), w_r.grad, rtol=1e-2, atol=1.0)
         torch.testing.assert_close(x.grad.float(), x_r.grad, rtol=1e-2, atol=1e-2)
 
-    @pytest.mark.parametrize("requires_grad_wb", [False, True])
+    @pytest.mark.parametrize("shape", [(256, 512), (4, 64, 256)], ids=lambda x: str(x))
+    @pytest.mark.parametrize("w_grad, b_grad", [(False, False), (True, False), (False, True), (True, True)])
     @pytest.mark.parametrize("backend", _backends)
-    def test_op_backward_dx_only(self, requires_grad_wb, backend):
+    def test_op_backward_partial_grads(self, shape, w_grad, b_grad, backend):
+        # weight and bias need grad independently; the one that doesn't must stay None
         if tilegym.is_backend_available(backend):
             tilegym.set_backend(backend)
         else:
             pytest.skip(f"Backend {backend} is not available")
         self.setUp()
+        torch.manual_seed(0)
         device = torch.device("cuda")
-        x = torch.randn((4, 64, 256), device=device, requires_grad=True)
-        weight = torch.randn((64,), device=device, requires_grad=requires_grad_wb)
-        bias = torch.randn((64,), device=device, requires_grad=requires_grad_wb)
+        c = shape[1]
+        x = torch.randn(shape, device=device, requires_grad=True)
+        weight = torch.randn((c,), device=device, requires_grad=w_grad)
+        bias = torch.randn((c,), device=device, requires_grad=b_grad)
         dy = torch.randn_like(x)
         tilegym.ops.layer_norm(x, 1, 2, weight, bias, 1e-5).backward(dy)
 
         x_r = x.detach().clone().requires_grad_(True)
-        self.reference(x_r, 1, 2, weight.detach(), bias.detach(), 1e-5, 0.0).backward(dy)
+        w_r = weight.detach().clone().requires_grad_(True)
+        b_r = bias.detach().clone().requires_grad_(True)
+        self.reference(x_r, 1, 2, w_r, b_r, 1e-5, 0.0).backward(dy)
         torch.testing.assert_close(x.grad, x_r.grad, rtol=1e-3, atol=1e-3)
+        if w_grad:
+            torch.testing.assert_close(weight.grad, w_r.grad, rtol=1e-3, atol=1e-3)
+        else:
+            assert weight.grad is None
+        if b_grad:
+            torch.testing.assert_close(bias.grad, b_r.grad, rtol=1e-3, atol=1e-3)
+        else:
+            assert bias.grad is None
