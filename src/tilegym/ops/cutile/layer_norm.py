@@ -496,14 +496,17 @@ def _layer_norm_bwd_dx_kernel(
     BLOCK_SIZE_W: ct.Constant[int],
 ):
     """
-    Grid(N, W // BLOCK_SIZE_W)
+    Grid(N * num_w_tiles,)
     dx for the general (N, C, W) layout, same tiling as _layer_norm_fwd_kernel.
+    The grid is 1D so a large W can't go past the 65535 limit on grid.y.
 
     First loop over C accumulates the two channel sums for each W position,
     second loop recomputes x_hat and writes dx.
     """
-    row = ct.bid(0)
-    wtile = ct.bid(1)
+    num_w_tiles = (x.shape[2] + BLOCK_SIZE_W - 1) // BLOCK_SIZE_W
+    bid = ct.bid(0)
+    row = bid // num_w_tiles
+    wtile = bid % num_w_tiles
     inv_c = 1.0 / C
 
     mu = ct.load(mean, index=(row, wtile), shape=(1, BLOCK_SIZE_W), padding_mode=ct.PaddingMode.ZERO)
@@ -565,7 +568,6 @@ def _layer_norm_bwd_dwdb_kernel(
     rstd,  # (N, W)
     dw,  # (num C tiles * BLOCK_SIZE_C,) fp32, zero filled
     db,  # (num C tiles * BLOCK_SIZE_C,) fp32, zero filled
-    W: ct.Constant[int],
     BLOCK_SIZE_C: ct.Constant[int],
     BLOCK_SIZE_W: ct.Constant[int],
 ):
@@ -573,34 +575,34 @@ def _layer_norm_bwd_dwdb_kernel(
     Grid(C // BLOCK_SIZE_C, num_splits)
     dw / db for the general (N, C, W) layout.
 
-    Each block owns one channel tile and a strided subset of the rows. It sums
-    dy * x_hat and dy over its rows and all W positions, then atomically adds the
-    channel totals into dw / db.
+    Each block owns one channel tile and a strided subset of the (row, W tile)
+    pairs, so the work spreads out even when N is small and W is large. It sums
+    dy * x_hat and dy over them, then atomically adds the channel totals into dw / db.
     """
     ctile = ct.bid(0)
     split = ct.bid(1)
     num_splits = ct.num_blocks(1)
-    N = x.shape[0]
+    num_w_tiles = (x.shape[2] + BLOCK_SIZE_W - 1) // BLOCK_SIZE_W
+    total = x.shape[0] * num_w_tiles
 
     acc_dw = ct.zeros((BLOCK_SIZE_C, BLOCK_SIZE_W), dtype=ct.float32)
     acc_db = ct.zeros((BLOCK_SIZE_C, BLOCK_SIZE_W), dtype=ct.float32)
-    for row in range(split, N, num_splits):
-        for w_start in range(0, W, BLOCK_SIZE_W):
-            wtile = w_start // BLOCK_SIZE_W
-            xt = ct.load(
-                x, index=(row, ctile, wtile), shape=(1, BLOCK_SIZE_C, BLOCK_SIZE_W), padding_mode=ct.PaddingMode.ZERO
-            )
-            xt = ct.astype(ct.reshape(xt, (BLOCK_SIZE_C, BLOCK_SIZE_W)), ct.float32)
-            dyt = ct.load(
-                dy, index=(row, ctile, wtile), shape=(1, BLOCK_SIZE_C, BLOCK_SIZE_W), padding_mode=ct.PaddingMode.ZERO
-            )
-            dyt = ct.astype(ct.reshape(dyt, (BLOCK_SIZE_C, BLOCK_SIZE_W)), ct.float32)
-            mu = ct.load(mean, index=(row, wtile), shape=(1, BLOCK_SIZE_W), padding_mode=ct.PaddingMode.ZERO)
-            r = ct.load(rstd, index=(row, wtile), shape=(1, BLOCK_SIZE_W), padding_mode=ct.PaddingMode.ZERO)
-
-            xhat = (xt - mu) * r
-            acc_dw = acc_dw + dyt * xhat
-            acc_db = acc_db + dyt
+    for i in range(split, total, num_splits):
+        row = i // num_w_tiles
+        wtile = i % num_w_tiles
+        xt = ct.load(
+            x, index=(row, ctile, wtile), shape=(1, BLOCK_SIZE_C, BLOCK_SIZE_W), padding_mode=ct.PaddingMode.ZERO
+        )
+        xt = ct.astype(ct.reshape(xt, (BLOCK_SIZE_C, BLOCK_SIZE_W)), ct.float32)
+        dyt = ct.load(
+            dy, index=(row, ctile, wtile), shape=(1, BLOCK_SIZE_C, BLOCK_SIZE_W), padding_mode=ct.PaddingMode.ZERO
+        )
+        dyt = ct.astype(ct.reshape(dyt, (BLOCK_SIZE_C, BLOCK_SIZE_W)), ct.float32)
+        mu = ct.load(mean, index=(row, wtile), shape=(1, BLOCK_SIZE_W), padding_mode=ct.PaddingMode.ZERO)
+        r = ct.load(rstd, index=(row, wtile), shape=(1, BLOCK_SIZE_W), padding_mode=ct.PaddingMode.ZERO)
+        xhat = (xt - mu) * r
+        acc_dw = acc_dw + dyt * xhat
+        acc_db = acc_db + dyt
 
     offsets = ctile * BLOCK_SIZE_C + ct.arange(BLOCK_SIZE_C, dtype=ct.int32)
     ct.atomic_add(dw, offsets, ct.sum(acc_dw, axis=1), check_bounds=False, memory_order=ct.MemoryOrder.RELAXED)
@@ -911,9 +913,10 @@ class _LayerNorm(torch.autograd.Function):
             # general (N, C, W) layout
             BLOCK_SIZE_W = min(next_power_of_2(W), 128)
             BLOCK_SIZE_C = min(next_power_of_2(C), max(1, cfg["ncw_dx_tile_elems"] // BLOCK_SIZE_W))
+            num_w_tiles = (W + BLOCK_SIZE_W - 1) // BLOCK_SIZE_W
             ct.launch(
                 stream,
-                (N, (W + BLOCK_SIZE_W - 1) // BLOCK_SIZE_W),
+                (N * num_w_tiles,),
                 _layer_norm_bwd_dx_kernel,
                 (
                     dx_squashed,
@@ -933,7 +936,7 @@ class _LayerNorm(torch.autograd.Function):
             num_c_tiles = (C + BLOCK_SIZE_C - 1) // BLOCK_SIZE_C
             dwdb = torch.zeros((2, num_c_tiles * BLOCK_SIZE_C), dtype=torch.float32, device=x.device)
             if need_dwdb:
-                num_splits = max(1, min(N, (cfg["ncw_dwdb_splits_per_sm"] * num_sms) // num_c_tiles))
+                num_splits = max(1, min(N * num_w_tiles, (cfg["ncw_dwdb_splits_per_sm"] * num_sms) // num_c_tiles))
                 ct.launch(
                     stream,
                     (num_c_tiles, num_splits),
@@ -945,15 +948,24 @@ class _LayerNorm(torch.autograd.Function):
                         rstd,
                         dwdb[0],
                         dwdb[1],
-                        W,
                         BLOCK_SIZE_C,
                         BLOCK_SIZE_W,
                     ),
                 )
 
-        dwdb = dwdb[:, :C].to(weight.dtype)
-        dw = dwdb[0].view(weight.shape)
-        db = dwdb[1].view(bias.shape).to(bias.dtype)
+        # cast dw and db straight from the fp32 sums to their own dtypes
+        need_dw, need_db = ctx.needs_input_grad[3], ctx.needs_input_grad[4]
+        dw = None
+        db = None
+        if need_dw and need_db and weight.dtype == bias.dtype:
+            dwdb = dwdb[:, :C].to(weight.dtype)
+            dw = dwdb[0].view(weight.shape)
+            db = dwdb[1].view(bias.shape)
+        else:
+            if need_dw:
+                dw = dwdb[0, :C].to(weight.dtype).view(weight.shape)
+            if need_db:
+                db = dwdb[1, :C].to(bias.dtype).view(bias.shape)
         return dx, None, None, dw, db, None, None
 
 

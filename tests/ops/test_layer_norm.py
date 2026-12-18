@@ -312,6 +312,39 @@ class Test_LayerNormBackward(common.PyTestCase):
         monkeypatch.setattr(ln, "_bwd_config", lambda device_index: (cfg, original(device_index)[1]))
         self.test_op_backward(shape, start_dim, end_dim, weight_shift, torch.bfloat16, backend)
 
+    @pytest.mark.parametrize("backend", _backends)
+    def test_op_backward_large_w(self, backend):
+        # W > 65535 * 128 used to put more than 65535 blocks on grid.y in the dx kernel
+        self.test_op_backward((1, 4, 8388608), 1, 2, 0.0, torch.float16, backend)
+
+    @pytest.mark.parametrize("backend", _backends)
+    def test_op_backward_mixed_dtypes(self, backend):
+        # fp16 weight with fp32 bias: db must be cast straight from fp32, not through fp16
+        if tilegym.is_backend_available(backend):
+            tilegym.set_backend(backend)
+        else:
+            pytest.skip(f"Backend {backend} is not available")
+        self.setUp()
+        torch.manual_seed(0)
+        device = torch.device("cuda")
+        x = torch.randn((8192, 256), dtype=torch.float16, device=device, requires_grad=True)
+        weight = torch.randn((256,), dtype=torch.float16, device=device, requires_grad=True)
+        bias = torch.randn((256,), dtype=torch.float32, device=device, requires_grad=True)
+        dy = torch.full((8192, 256), 10.0, dtype=torch.float16, device=device)
+        tilegym.ops.layer_norm(x, 1, 2, weight, bias, 1e-5).backward(dy)
+
+        x_r = x.detach().float().requires_grad_(True)
+        w_r = weight.detach().float().requires_grad_(True)
+        b_r = bias.detach().clone().requires_grad_(True)
+        self.reference(x_r, 1, 2, w_r, b_r, 1e-5, 0.0).backward(dy.float())
+
+        assert weight.grad.dtype == torch.float16
+        assert bias.grad.dtype == torch.float32
+        # each db entry is 8192 * 10 = 81920, more than fp16 can hold
+        torch.testing.assert_close(bias.grad, b_r.grad, rtol=1e-5, atol=1e-3)
+        torch.testing.assert_close(weight.grad.float(), w_r.grad, rtol=1e-2, atol=1.0)
+        torch.testing.assert_close(x.grad.float(), x_r.grad, rtol=1e-2, atol=1e-2)
+
     @pytest.mark.parametrize("requires_grad_wb", [False, True])
     @pytest.mark.parametrize("backend", _backends)
     def test_op_backward_dx_only(self, requires_grad_wb, backend):
