@@ -610,7 +610,7 @@ def _layer_norm_bwd_dwdb_kernel(
 
 
 # Backward tile settings. The default is the safe one, measured on A100 (sm_80): one
-# row per tile and small tiles, since multi-row tiles compile and run very badly there.
+# row per tile and small tiles, since multi-row tiles measured significantly slower on sm_80.
 # Bigger tiles are only used on GPUs they were measured on: B300 (sm_103, used for
 # all datacenter Blackwell, sm_10x) and RTX 5090 (sm_120, used for sm_12x).
 _BWD_CFG_DEFAULT = {

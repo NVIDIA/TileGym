@@ -4,8 +4,14 @@
 
 """Benchmark: tilegym.ops.layer_norm backward (dx, dweight, dbias)."""
 
+import sys
+from pathlib import Path
+
 import torch
 import triton
+
+# run_all_json.py runs each benchmark from its own folder, so add tests/benchmark for bench_utils
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from bench_utils import profile_with_l2flush
 
 import tilegym
