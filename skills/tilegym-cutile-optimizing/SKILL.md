@@ -98,7 +98,7 @@ at <https://github.com/NVIDIA/cutile-python>.
 Use the wiki language page for the practical working model, common conversion
 mistakes, and known failure behavior:
 
-```bash
+```text
 grep -ril "id: cutile-language" wiki/cutile-knowledge-wiki/
 ```
 
@@ -133,6 +133,8 @@ formed independently.
 | Looks like                              | Page                                           |
 | --------------------------------------- | ---------------------------------------------- |
 | dense matmul / bmm / grouped GEMM       | `wiki/cutile-knowledge-wiki/kernels/kernel-gemm.md`                  |
+| GEMM + pointwise tail (bias/act/GLU)    | `wiki/cutile-knowledge-wiki/kernels/kernel-fused-linear-epilogue.md` |
+| quantized GEMM (fp8/fp4 block scales)   | `wiki/cutile-knowledge-wiki/kernels/kernel-block-scaled-gemm.md`     |
 | attention prefill (FMHA forward)        | `wiki/cutile-knowledge-wiki/kernels/kernel-attention-prefill.md`     |
 | attention decode (few queries, long KV) | `wiki/cutile-knowledge-wiki/kernels/kernel-attention-decode.md`      |
 | layer norm / RMS norm / per-slice stats | `wiki/cutile-knowledge-wiki/kernels/kernel-norms.md`                 |
@@ -140,6 +142,7 @@ formed independently.
 | RoPE / paired 2D rotations              | `wiki/cutile-knowledge-wiki/kernels/kernel-rope.md`                  |
 | prefix sum / cumsum / histogram         | `wiki/cutile-knowledge-wiki/kernels/kernel-scan-histogram.md`        |
 | embedding / index-select / paged gather | `wiki/cutile-knowledge-wiki/kernels/kernel-gather-scatter.md`        |
+| batched FFT                             | `wiki/cutile-knowledge-wiki/kernels/kernel-fft.md`                   |
 | MoE token-routing auxiliaries           | `wiki/cutile-knowledge-wiki/kernels/kernel-moe-align.md`             |
 
 A family match is only a starting point. A recommendation may also depend on the
@@ -227,7 +230,7 @@ have the same effect in another architecture.
 Use fallback search only for an exact term, error message, API, kernel type, or
 technique:
 
-```bash
+```text
 grep -ril "<specific term>" wiki/cutile-knowledge-wiki/
 ```
 

@@ -360,6 +360,18 @@ def _solve_kkt_16_block_full_skip1(b_A):
     return b_Ai + ct.astype(m_I, ct.float32)
 
 
+def _scatter_kkt_row(A, bt_batch, t_base, rows, i_h, cols, T, BT, b0, b1, b2, b3):
+    row = ct.cat((ct.cat((b0, b1), 1), ct.cat((b2, b3), 1)), 1)
+    mask = ct.expand_dims(rows < T, 1) & ct.expand_dims(cols < BT, 0)
+    ct.scatter(
+        A,
+        (bt_batch, ct.expand_dims(t_base + rows, 1), i_h, ct.expand_dims(cols, 0)),
+        ct.astype(row, A.dtype),
+        mask=mask,
+        check_bounds=False,
+    )
+
+
 @ct.kernel
 def chunk_gated_delta_rule_fwd_kkt_solve_kernel(
     k,
@@ -646,95 +658,14 @@ def chunk_gated_delta_rule_fwd_kkt_solve_kernel(
     rA2 = i_tc2 + cBC
     rA3 = i_tc3 + cBC
 
-    msk_A00 = ct.expand_dims(rA0 < T, 1) & ct.expand_dims(cBC < BT, 0)
-    ct.scatter(
-        A,
-        (bt_batch, ct.expand_dims(t_base + rA0, 1), i_h, ct.expand_dims(cBC, 0)),
-        ct.astype(b_Ai00, A.dtype),
-        mask=msk_A00,
-        check_bounds=False,
-    )
-
-    msk_A10 = ct.expand_dims(rA1 < T, 1) & ct.expand_dims(cBC < BT, 0)
-    ct.scatter(
-        A,
-        (bt_batch, ct.expand_dims(t_base + rA1, 1), i_h, ct.expand_dims(cBC, 0)),
-        ct.astype(b_Ai10, A.dtype),
-        mask=msk_A10,
-        check_bounds=False,
-    )
-
-    msk_A11 = ct.expand_dims(rA1 < T, 1) & ct.expand_dims((BC + cBC) < BT, 0)
-    ct.scatter(
-        A,
-        (bt_batch, ct.expand_dims(t_base + rA1, 1), i_h, ct.expand_dims(BC + cBC, 0)),
-        ct.astype(b_Ai11, A.dtype),
-        mask=msk_A11,
-        check_bounds=False,
-    )
-
-    msk_A20 = ct.expand_dims(rA2 < T, 1) & ct.expand_dims(cBC < BT, 0)
-    ct.scatter(
-        A,
-        (bt_batch, ct.expand_dims(t_base + rA2, 1), i_h, ct.expand_dims(cBC, 0)),
-        ct.astype(b_Ai20, A.dtype),
-        mask=msk_A20,
-        check_bounds=False,
-    )
-
-    msk_A21 = ct.expand_dims(rA2 < T, 1) & ct.expand_dims((BC + cBC) < BT, 0)
-    ct.scatter(
-        A,
-        (bt_batch, ct.expand_dims(t_base + rA2, 1), i_h, ct.expand_dims(BC + cBC, 0)),
-        ct.astype(b_Ai21, A.dtype),
-        mask=msk_A21,
-        check_bounds=False,
-    )
-
-    msk_A22 = ct.expand_dims(rA2 < T, 1) & ct.expand_dims((2 * BC + cBC) < BT, 0)
-    ct.scatter(
-        A,
-        (bt_batch, ct.expand_dims(t_base + rA2, 1), i_h, ct.expand_dims(2 * BC + cBC, 0)),
-        ct.astype(b_Ai22, A.dtype),
-        mask=msk_A22,
-        check_bounds=False,
-    )
-
-    msk_A30 = ct.expand_dims(rA3 < T, 1) & ct.expand_dims(cBC < BT, 0)
-    ct.scatter(
-        A,
-        (bt_batch, ct.expand_dims(t_base + rA3, 1), i_h, ct.expand_dims(cBC, 0)),
-        ct.astype(b_Ai30, A.dtype),
-        mask=msk_A30,
-        check_bounds=False,
-    )
-
-    msk_A31 = ct.expand_dims(rA3 < T, 1) & ct.expand_dims((BC + cBC) < BT, 0)
-    ct.scatter(
-        A,
-        (bt_batch, ct.expand_dims(t_base + rA3, 1), i_h, ct.expand_dims(BC + cBC, 0)),
-        ct.astype(b_Ai31, A.dtype),
-        mask=msk_A31,
-        check_bounds=False,
-    )
-
-    msk_A32 = ct.expand_dims(rA3 < T, 1) & ct.expand_dims((2 * BC + cBC) < BT, 0)
-    ct.scatter(
-        A,
-        (bt_batch, ct.expand_dims(t_base + rA3, 1), i_h, ct.expand_dims(2 * BC + cBC, 0)),
-        ct.astype(b_Ai32, A.dtype),
-        mask=msk_A32,
-        check_bounds=False,
-    )
-
-    msk_A33 = ct.expand_dims(rA3 < T, 1) & ct.expand_dims((3 * BC + cBC) < BT, 0)
-    ct.scatter(
-        A,
-        (bt_batch, ct.expand_dims(t_base + rA3, 1), i_h, ct.expand_dims(3 * BC + cBC, 0)),
-        ct.astype(b_Ai33, A.dtype),
-        mask=msk_A33,
-        check_bounds=False,
-    )
+    # Each row sub-chunk stores its full [BC, 4 * BC] row, zeros above the diagonal,
+    # so A needs no host-side zero-fill.
+    b_z = ct.zeros((BC, BC), dtype=ct.float32)
+    c4 = ct.arange(4 * BC, dtype=ct.int32)
+    _scatter_kkt_row(A, bt_batch, t_base, rA0, i_h, c4, T, BT, b_Ai00, b_z, b_z, b_z)
+    _scatter_kkt_row(A, bt_batch, t_base, rA1, i_h, c4, T, BT, b_Ai10, b_Ai11, b_z, b_z)
+    _scatter_kkt_row(A, bt_batch, t_base, rA2, i_h, c4, T, BT, b_Ai20, b_Ai21, b_Ai22, b_z)
+    _scatter_kkt_row(A, bt_batch, t_base, rA3, i_h, c4, T, BT, b_Ai30, b_Ai31, b_Ai32, b_Ai33)
 
 
 # chunk_gated_delta_rule_fwd_kkt_solve_2block_kernel  (2 sub-chunks, BC=32)
@@ -3473,14 +3404,10 @@ def chunk_gated_delta_rule_fwd_intra(k, v, g=None, beta=None, cu_seqlens=None, c
     NT = _cdiv(T, BT) if cu_seqlens is None else len(chunk_indices)
 
     is_varlen = cu_seqlens is not None
-    # Dense fast path (bf16, non-varlen, whole chunks): the 2block_full kernel fully
-    # overwrites A (incl. zero upper triangle) so torch.empty is correct; other paths
-    # may leave holes and keep torch.zeros.
+    # Both kkt-solve kernels write every row's full [BT] span, zeros above the
+    # diagonal included, so A needs no zero-fill.
+    A = torch.empty(B, T, HV, BT, device=k.device, dtype=k.dtype)
     use_full_kernel = k.dtype != torch.float32 and not is_varlen and T % BT == 0 and K <= 256
-    if use_full_kernel:
-        A = torch.empty(B, T, HV, BT, device=k.device, dtype=k.dtype)
-    else:
-        A = torch.zeros(B, T, HV, BT, device=k.device, dtype=k.dtype)
     dev = k.device
     BK = 64
     g_arg = _opt(g, dev)

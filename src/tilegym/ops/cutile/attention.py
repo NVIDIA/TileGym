@@ -129,8 +129,7 @@ def fmha_kernel_impl(
             # Causal mask
             if CAUSAL:
                 mask = mask & (offs_m >= offs_n)  # [TILE_M, TILE_N]
-            mask = ct.where(mask, 0.0, -math.inf)  # [TILE_M, TILE_N]
-            qk += mask
+            qk = ct.where(mask, qk, -math.inf)
 
         # Moving qk_scale multiplication after reduce_max is to improve performance.
         m_ij = max(m_i, ct.max(qk, axis=-1, keepdims=True) * qk_scale)
@@ -317,8 +316,7 @@ def _fmha_fwd_kernel_with_lse(
                 mask = mask & (offs_n < k_seqlen)
             if CAUSAL:
                 mask = mask & (offs_m >= offs_n)
-            mask = ct.where(mask, 0.0, -math.inf)
-            qk += mask
+            qk = ct.where(mask, qk, -math.inf)
 
         m_ij = max(m_i, ct.max(qk, axis=-1, keepdims=True) * qk_scale)
         qk = qk * qk_scale - m_ij
@@ -798,7 +796,7 @@ def _cutile_autotune_fmha(
             str(q.device),
         )
         if fwd_cache_key not in _fmha_fwd_tune_cache:
-            with ct.compiler_timeout(5):
+            with ct.compiler_timeout(30):
                 result = exhaustive_search(
                     list(_fmha_autotune_configs(hidden_size)),
                     stream,
@@ -1118,7 +1116,7 @@ def _fmha_backward(
             str(q.device),
         )
         if dkdv_cache_key not in _fmha_bwd_dkdv_tune_cache:
-            with ct.compiler_timeout(5):
+            with ct.compiler_timeout(30):
                 result = exhaustive_search(
                     list(_fmha_bwd_dkdv_autotune_configs(hidden_size)),
                     stream,
@@ -1220,7 +1218,7 @@ def _fmha_backward(
             str(q.device),
         )
         if dq_cache_key not in _fmha_bwd_dq_tune_cache:
-            with ct.compiler_timeout(5):
+            with ct.compiler_timeout(30):
                 result = exhaustive_search(
                     list(_fmha_bwd_dq_autotune_configs(hidden_size)),
                     stream,

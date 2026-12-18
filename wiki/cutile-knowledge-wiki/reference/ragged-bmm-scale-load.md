@@ -2,8 +2,8 @@
 id: ragged-bmm-scale-load
 kind: reference
 title: ragged-bmm-scale-load (code snapshot)
-summary: Frozen code snapshot (2026-10); cited by: kernel-block-scaled-gemm
-used_by: [kernel-block-scaled-gemm]
+summary: Frozen code snapshot (2026-10); cited by: kernel-block-scaled-gemm, tech-ragged-load-bounded-store
+used_by: [kernel-block-scaled-gemm, tech-ragged-load-bounded-store]
 ---
 
 <!--- SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved. --->

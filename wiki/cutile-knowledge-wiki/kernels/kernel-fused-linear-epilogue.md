@@ -48,6 +48,10 @@ See `reference/gluact-accumulator-init.md`.
   (`_cutile_autotune_linear_gluact`, `src/tilegym/ops/cutile/linear_gluact_linear.py`).
   Treat recorded winners as perishable; keep the space wide and re-tune per shape.
 - **Host-overhead traps.**
+  - *Per-call placeholder allocs*: absent optional kernel arguments still need a placeholder
+    tensor; a fresh `torch.zeros(1)` dummy on every call adds an allocation plus a tiny fill launch
+    on the hot path. Cache read-only dummy tensors at module scope keyed by `(device, dtype)`
+    instead (see `tech-copy-batching` for the FLA linear-attention measurement).
 
   - *Materialized temporaries*: `grad_weight.addmm_(a.t(), b)` avoids the explicit
     `a.t() @ b` temporary needed by a separate `add_` (liger fused_linear_jsd).

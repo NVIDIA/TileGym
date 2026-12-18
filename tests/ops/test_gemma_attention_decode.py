@@ -37,6 +37,7 @@ def _get_qkv_decode(
     head_dim: int,
     device: torch.device,
     dtype: torch.dtype,
+    normal_std: float = 0.5,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """
     Generate Q, K, V tensors for decode testing.
@@ -48,11 +49,11 @@ def _get_qkv_decode(
     Returns tensors in BNSD layout: [batch, num_heads, seq_len, head_dim]
     """
     # Q: [batch, num_heads_q, 1, head_dim]
-    q = _get_data(batch, num_heads_q, 1, head_dim, dtype=dtype, device=device)
+    q = _get_data(batch, num_heads_q, 1, head_dim, dtype=dtype, device=device, normal_std=normal_std)
     # K: [batch, num_heads_kv, seq_len_kv, head_dim]
-    k = _get_data(batch, num_heads_kv, seq_len_kv, head_dim, dtype=dtype, device=device)
+    k = _get_data(batch, num_heads_kv, seq_len_kv, head_dim, dtype=dtype, device=device, normal_std=normal_std)
     # V: [batch, num_heads_kv, seq_len_kv, head_dim]
-    v = _get_data(batch, num_heads_kv, seq_len_kv, head_dim, dtype=dtype, device=device)
+    v = _get_data(batch, num_heads_kv, seq_len_kv, head_dim, dtype=dtype, device=device, normal_std=normal_std)
     return q, k, v
 
 
@@ -161,6 +162,7 @@ class TestGemmaAttentionDecode(common.PyTestCase):
             # # Longer sequences
             (1, 8, 8, 10024, 64, 0, None, torch.float16),
             (1, 8, 8, 10019, 64, 256, 50.0, torch.bfloat16),
+            (1, 16, 8, 1024, 128, 0, None, torch.bfloat16),
         ],
     )
     @pytest.mark.parametrize("backend", _backends)
@@ -190,7 +192,11 @@ class TestGemmaAttentionDecode(common.PyTestCase):
         device = torch.device("cuda")
 
         # Create test data
-        q, k, v = _get_qkv_decode(batch_size, num_heads, num_kv_heads, seq_len_kv, head_dim, device, dtype)
+        # Unit variance keeps the per-head LSE values far enough apart that an LSE written to the
+        # wrong head exceeds the tolerance.
+        q, k, v = _get_qkv_decode(
+            batch_size, num_heads, num_kv_heads, seq_len_kv, head_dim, device, dtype, normal_std=1.0
+        )
         scaling = 1.0 / math.sqrt(head_dim)
 
         # Run test

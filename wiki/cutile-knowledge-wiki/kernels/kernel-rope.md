@@ -2,7 +2,7 @@
 id: kernel-rope
 kind: kernel
 title: RoPE (rotary position embedding)
-summary: Paired 2D rotation of Q/K feature pairs by position-dependent cos/sin — elementwise-with-permutation, purely memory-bound; wins come from load/store vectorization, occupancy, and fusing into quantize/cache-append.
+summary: Paired 2D rotation of Q/K feature pairs by position-dependent cos/sin — elementwise-with-permutation, purely memory-bound; wins come from load/store vectorization, occupancy, and fusing into FP8 quantization.
 ---
 
 <!--- SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved. --->
@@ -18,8 +18,9 @@ attention: `y1 = x1*cos - x2*sin`, `y2 = x2*cos + x1*sin`, with `cos`/`sin` prec
 rotation index) and shared across heads. Two pairing conventions exist and are **not** interchangeable:
 
 - **Half-split** (HuggingFace `rotate_half`): the partner of element `d` is `d + rope_dim/2`. This is what
-  `src/tilegym/ops/cutile/rope.py` implements — the kernel loads the two halves as separate tiles via
-  tile-space indexing (`dim_tile=0/1`) and never does a strided element shuffle.
+  `src/tilegym/ops/cutile/rope.py` implements — the host passes the first `rope_dim` elements of Q/K as a
+  zero-copy `(..., 2, rope_dim // 2)` view (`_half_split_view`), and the kernel loads the two halves as
+  separate tiles by indexing 0/1 on that half axis, never doing a strided element shuffle.
 - **Interleaved** (stride-2 pairs): partner of element `2i` is `2i+1`
   (`_apply_rope_interleave_batched` in `src/tilegym/suites/flashinfer/cutile/rope_quantize_fp8.py`).
 
@@ -42,8 +43,9 @@ adds per pair — negligible. The kernel is a pure memory shape: read Q and K on
   wide contiguous tiles — the "permutation" costs nothing when expressed as two tile loads instead of a
   gather.
 - cos/sin rows are loaded once per (batch, position) and broadcast across the head axis of the tile.
-- The fused serving variant processes `TOKENS_PER_BLOCK` tokens per CTA and appends the rotated+quantized K/V
-  into the paged cache in the same kernel (`_rope_quantize_fp8_kernel`,
+- The fused serving variant processes `TOKENS_PER_BLOCK` tokens per CTA, applying RoPE to Q/K rotary
+  dims while quantizing both rotary and non-rotary Q/K slices into four output tensors (`q_rope_out`,
+  `k_rope_out`, `q_nope_out`, `k_nope_out`) in one kernel (`_rope_quantize_fp8_kernel`,
   `src/tilegym/suites/flashinfer/cutile/rope_quantize_fp8.py`).
 
 ## What dominates performance
@@ -64,8 +66,9 @@ adds per pair — negligible. The kernel is a pure memory shape: read Q and K on
   lane masking was added — a correctness cliff, not just a perf one (unsloth RoPE). The
   same change skips the cos/sin dtype cast when it already matches Q's dtype.
 - **Launch overhead at decode.** At `seq_len=1` the whole op is a few microseconds; host-side prep
-  (reshapes, table slicing, allocations) can rival the kernel. The in-place, no-host-reshape design of
-  `_rope_forward` (tile-space indexing instead of host slice/cat for partial RoPE) exists for this reason.
+  (reshapes, table slicing, allocations) can rival the kernel. The in-place, copy-free design of
+  `_rope_forward` (zero-copy half-split views of Q/K and cos/sin instead of host slice/cat copies for
+  partial RoPE) exists for this reason.
 - **Being a separate kernel at all.** RoPE's bytes are a pure tax adjacent to attention; the biggest wins are
   fusions that make the pass free (below).
 
@@ -75,10 +78,10 @@ adds per pair — negligible. The kernel is a pure memory shape: read Q and K on
 - **tech-tma-load** — with the explicit caveat that high-dimensional descriptors can cost more than gather at
   small tile widths; measure both paths per shape.
 - **tech-copy-batching** — batch multiple tokens per CTA when tokens are small (`TOKENS_PER_BLOCK` x occupancy
-  autotune space in the fused FP8 kernel; B200); tile-space partial-RoPE indexing instead of host
-  reshape/slice/cat (`_rope_forward` docstring, `src/tilegym/ops/cutile/rope.py`).
+  autotune space in the fused FP8 kernel; B200); zero-copy half-split views for partial RoPE instead of
+  host slice/cat copies (`_rope_forward` docstring, `src/tilegym/ops/cutile/rope.py`).
 - **tech-epilogue-fusion** — the high-leverage direction:
-  - RoPE + FP8 quantize + paged KV-cache append in one kernel
+  - RoPE + FP8 quantize of rotary and non-rotary Q/K slices in one kernel
     (`flashinfer.rope.rope_quantize_fp8`, `src/tilegym/suites/flashinfer/cutile/rope_quantize_fp8.py`).
   - Attention kernels that consume rotary dims directly (MLA prefill/decode take separate `qpe/kpe`
     inputs — `src/tilegym/ops/cutile/mla_decoding.py`) remove the standalone K-side pass.
@@ -97,7 +100,7 @@ adds per pair — negligible. The kernel is a pure memory shape: read Q and K on
 - `src/tilegym/suites/unsloth/cutile/rope_embedding.py` (`unsloth.rope_embedding`,
   `unsloth.rope_embedding_qk`).
 - `src/tilegym/suites/flashinfer/cutile/rope_quantize_fp8.py` (`flashinfer.rope.rope_quantize_fp8`) — fused
-  RoPE + FP8 quantize + cache append.
+  RoPE + FP8 quantization for rotary and non-rotary Q/K.
 - Triton twin: `src/tilegym/ops/triton/rope.py`.
 - Tests/benchmarks: `tests/ops/test_rope.py`, `tests/suites/liger/test_rope.py`,
   `tests/suites/liger/test_llama4_rope.py`, `tests/suites/unsloth/test_rope_embedding.py`,

@@ -83,6 +83,8 @@ GPU→CPU sync sits on the launch path.
   shapes, so measure the full matrix.
 
 ## Evidence
+
+- FLA linear-attention chunk, dense (non-varlen) path: caching the read-only placeholder tensors per device (and per dtype for `_dummy_state`; `_dummy_int`, `_dummy_int2`, `_dummy_state` in `src/tilegym/suites/fla/cutile/linear_attention_chunk.py`) removed 6 FillFunctor launches per forward, ~7 µs of pure overhead — ~13% of the 55 µs B=8, T=1024, H=8 shape. Previous measurement. [2026-07, B200]
 - unsloth grouped_gemm fwd/dX: persistent grid removed host-side tile mapping, its caching, and the GPU→CPU sync from `m_sizes.tolist()`; benchmarked under CUDA Graph.
 - flashinfer prefill paged KV (B200): `ct.cat` of per-page loads replaced by `ct.load_advanced_indexing` page-level gather — NUM_PAGES transactions instead of BLOCK_N token-level ones; same pattern on 3D/4D decode caches. [2026-07]
 - Other in-repo instances (B200): liger rms_norm bwd (`torch.empty` for a fully-written partial buffer), fused_linear_jsd (in-place `addmm_`), liger FLCE (one upstream d_logits scale replacing per-gradient launches), unsloth suite (vectorized tile mapping, arithmetic BLOCK_SIZE), rope_quantize_fp8 (TOKENS_PER_BLOCK batching), block-scale matmul (host 5D scale pre-pack). [2026-07]
