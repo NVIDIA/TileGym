@@ -42,7 +42,7 @@ their own namespace (`tilegym.suites.*`) and are tracked in §1.3 instead.
 | Linear Attention / SSM | Recurrent Gated Delta Rule | ✅ Available | N/A |
 | Normalization | Cache Layer Normalization | 🚧 WIP (Internal) | 🚧 WIP (Internal) |
 | Normalization | Group Normalization | 📅 Planned | 📅 Planned |
-| Normalization | Layer Normalization | ✅ Available | 📅 Planned |
+| Normalization | Layer Normalization | ✅ Available | 🧪 Experimental |
 | Normalization | Layer Normalization Legacy | ✅ Available | 📅 Planned |
 | Normalization | RMS Normalization | ✅ Available | 🧪 Experimental |
 | Activation | Dropout | ✅ Available | ✅ Available |
