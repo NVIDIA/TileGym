@@ -2,6 +2,7 @@
 #
 # SPDX-License-Identifier: MIT
 
+from itertools import product
 from types import SimpleNamespace
 from typing import Optional
 
@@ -38,26 +39,26 @@ def _gemm_calculate_pid_ct(pid, M, N, BLOCK_M, BLOCK_N, GROUP_SIZE_M):
 
 
 # Autotuning
-def _w8a8_autotune_configs(block_n_quant, block_k_quant):
-    """Yield autotune configurations for the W8A8 FP8 matmul kernel.
+def _w8a8_autotune_configs(block_n_quant, block_k_quant, device):
+    """Keep N and K tiles equal to the quantization blocks for correct scale indexing.
 
-    BLOCK_SIZE_N and BLOCK_SIZE_K must equal the quantization block sizes for
-    correct scale indexing. The first candidate is also used when tuning is disabled.
+    The first candidate is also used when autotuning is disabled.
     """
-    for block_m in [16, 32, 64, 128]:
-        for occupancy in [1, 2, 4]:
-            for swap_ab in [True, False]:
-                for use_tma in [False, True]:
-                    yield SimpleNamespace(
-                        BLOCK_SIZE_M=block_m,
-                        BLOCK_SIZE_N=block_n_quant,
-                        BLOCK_SIZE_K=block_k_quant,
-                        GROUP_SIZE_M=16,
-                        num_ctas=1,
-                        occupancy=occupancy,
-                        swap_ab=swap_ab,
-                        use_tma=use_tma,
-                    )
+    candidates = list(product((16, 32, 64, 128), (1, 2, 4), (True, False), (False, True)))
+    if block_n_quant == block_k_quant == 32 and torch.cuda.get_device_capability(device) == (9, 0):
+        candidates.extend([(256, 2, False, True), (128, 3, False, True)])
+
+    for block_m, occupancy, swap_ab, use_tma in candidates:
+        yield SimpleNamespace(
+            BLOCK_SIZE_M=block_m,
+            BLOCK_SIZE_N=block_n_quant,
+            BLOCK_SIZE_K=block_k_quant,
+            GROUP_SIZE_M=16,
+            num_ctas=1,
+            occupancy=occupancy,
+            swap_ab=swap_ab,
+            use_tma=use_tma,
+        )
 
 
 def _w8a8_early_config_prune(configs, M):
@@ -281,7 +282,7 @@ def _cutile_autotune_w8a8(
 
     cache_key = (M, N, K, block_n, block_k, output_dtype_int, use_tma, A.dtype, str(A.device))
     if cache_key not in _w8a8_tune_cache:
-        configs = list(_w8a8_autotune_configs(block_n, block_k))
+        configs = list(_w8a8_autotune_configs(block_n, block_k, A.device))
         configs = _w8a8_early_config_prune(configs, M)
         configs = _w8a8_filter_use_tma(configs, use_tma)
         if is_autotune_disabled():
