@@ -32,6 +32,7 @@ def supports_fp8(arch: str) -> bool:
     match = re.fullmatch(r"sm(\d+)", arch)
     return match is None or int(match.group(1)) >= 89
 
+
 # Cleared by the disable_cudagraph marker for work that cannot be captured.
 USE_CUDA_GRAPH = True
 
