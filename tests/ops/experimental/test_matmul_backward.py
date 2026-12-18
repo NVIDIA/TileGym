@@ -29,29 +29,27 @@ def _reference_grads(a, b, trans_a, trans_b, dc):
 
 
 class Test_MatmulBackward(common.PyTestCase):
-    @staticmethod
-    def reference(a, b, trans_a=False, trans_b=False):
-        if trans_a:
-            a = a.t()
-        if trans_b:
-            b = b.t()
-        return a @ b
-
     _backends = ["cutile"]
 
     def _check(self, m, n, k, trans_a, trans_b, dtype, static_persistent):
         a, b = _make_inputs(m, n, k, trans_a, trans_b, dtype)
-        # fp32 runs on tensor cores as tf32, which rounds the inputs, so near-zero outputs can be
-        # off by ~sqrt(K) * 1e-3; fp16/bf16 inputs are exact and only the output rounding differs.
-        self.assertCorrectness(
-            tilegym.ops.matmul,
-            self.reference,
-            {"a": a, "b": b, "trans_a": trans_a, "trans_b": trans_b},
-            extra_test_kwargs={"static_persistent": static_persistent},
-            gradient=torch.randn_like,
-            rtol=2e-2,
-            atol=2e-1 if dtype == torch.float32 else 1e-1,
-        )
+        c = tilegym.ops.matmul(a, b, trans_a=trans_a, trans_b=trans_b, static_persistent=static_persistent)
+        dc = torch.randn_like(c)
+        c.backward(dc)
+        # Compare against float64, not against torch in the same dtype: with randn inputs many
+        # outputs come from cancellation, and torch's bf16/fp16 GEMM may reduce in lower
+        # precision, so it is not an exact reference there.
+        a64 = a.detach().double().requires_grad_(True)
+        b64 = b.detach().double().requires_grad_(True)
+        c64 = (a64.t() if trans_a else a64) @ (b64.t() if trans_b else b64)
+        c64.backward(dc.double())
+        # bf16/fp16 results are only rounded once at the end (fp32 accumulation); fp32 runs on
+        # tensor cores as tf32, which rounds the inputs, so near-zero values can be off by
+        # ~sqrt(K) * 1e-3.
+        atol = 2e-1 if dtype == torch.float32 else 5e-2
+        torch.testing.assert_close(c.double(), c64, rtol=1e-2, atol=atol)
+        torch.testing.assert_close(a.grad.double(), a64.grad, rtol=1e-2, atol=atol)
+        torch.testing.assert_close(b.grad.double(), b64.grad, rtol=1e-2, atol=atol)
 
     @pytest.mark.parametrize(
         "m, n, k",

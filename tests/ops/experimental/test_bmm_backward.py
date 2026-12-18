@@ -29,28 +29,24 @@ def _reference_grads(a, b, transpose_a, transpose_b, dc):
 
 
 class Test_BMMBackward(common.PyTestCase):
-    @staticmethod
-    def reference(a, b, transpose_a=False, transpose_b=False):
-        if transpose_a:
-            a = torch.transpose(a, 1, 2)
-        if transpose_b:
-            b = torch.transpose(b, 1, 2)
-        return torch.bmm(a, b)
-
     _backends = ["cutile"]
 
-    def _check(self, q, m, n, k, transpose_a, transpose_b, dtype):
+    def _check(self, q, m, n, k, transpose_a, transpose_b, dtype, static_persistent=True):
         a, b = _make_inputs(q, m, n, k, transpose_a, transpose_b, dtype)
-        # same tolerances as the matmul backward test, in case fp32 runs on tensor cores as tf32
-        self.assertCorrectness(
-            tilegym.ops.bmm,
-            self.reference,
-            {"a": a, "b": b, "transpose_a": transpose_a, "transpose_b": transpose_b},
-            extra_test_kwargs={"static_persistent": True},
-            gradient=torch.randn_like,
-            rtol=2e-2,
-            atol=2e-1 if dtype == torch.float32 else 1e-1,
-        )
+        c = tilegym.ops.bmm(a, b, transpose_a=transpose_a, transpose_b=transpose_b, static_persistent=static_persistent)
+        dc = torch.randn_like(c)
+        c.backward(dc)
+        # float64 reference, for the same reason as in the matmul backward test
+        a64 = a.detach().double().requires_grad_(True)
+        b64 = b.detach().double().requires_grad_(True)
+        op_a = a64.transpose(1, 2) if transpose_a else a64
+        op_b = b64.transpose(1, 2) if transpose_b else b64
+        torch.bmm(op_a, op_b).backward(dc.double())
+        c64 = torch.bmm(op_a.detach(), op_b.detach())
+        atol = 2e-1 if dtype == torch.float32 else 5e-2
+        torch.testing.assert_close(c.double(), c64, rtol=1e-2, atol=atol)
+        torch.testing.assert_close(a.grad.double(), a64.grad, rtol=1e-2, atol=atol)
+        torch.testing.assert_close(b.grad.double(), b64.grad, rtol=1e-2, atol=atol)
 
     @pytest.mark.parametrize(
         "q, m, n, k",
@@ -91,16 +87,7 @@ class Test_BMMBackward(common.PyTestCase):
         else:
             pytest.skip(f"Backend {backend} is not available")
         self.setUp()
-        a, b = _make_inputs(4, 256, 192, 320, False, False, dtype)
-        self.assertCorrectness(
-            tilegym.ops.bmm,
-            self.reference,
-            {"a": a, "b": b},
-            extra_test_kwargs={"static_persistent": False},
-            gradient=torch.randn_like,
-            rtol=2e-2,
-            atol=1e-1,
-        )
+        self._check(4, 256, 192, 320, False, False, dtype, static_persistent=False)
 
     @pytest.mark.parametrize("transpose_a, transpose_b", [(False, False), (False, True), (True, False), (True, True)])
     @pytest.mark.parametrize("requires_grad_a, requires_grad_b", [(True, False), (False, True)])
