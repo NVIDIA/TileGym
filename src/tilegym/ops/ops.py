@@ -248,6 +248,28 @@ def softmax(
 
 
 @dispatch(
+    "squares",
+)
+def squares(
+    x: torch.Tensor,
+    out: Optional[torch.Tensor] = None,
+    **kwargs: Any,
+):
+    """
+    Elementwise square, x * x.
+
+    Args:
+        x: Input tensor of any shape
+        out: Optional preallocated contiguous output tensor with the shape and dtype of x
+        **kwargs: Additional arguments for backend-specific configurations
+
+    Returns:
+        torch.Tensor with the shape and dtype of x
+    """
+    raise NotImplementedError(f"squares is not implemented for {get_current_backend()}")
+
+
+@dispatch(
     "layer_norm_legacy",
     fallback_backend="triton",
 )
