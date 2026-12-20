@@ -110,9 +110,8 @@ class Test_Per_Token_Group_Quant_8bit(common.PyTestCase):
             pytest.skip("scale_ue8m0 requires column_major_scales=True")
         if scale_tma_aligned and not column_major_scales:
             pytest.skip("scale_tma_aligned requires column_major_scales=True")
-        # Ampere (sm80) has no native FP8 support; kernel/backend may fail or be unsupported.
-        if arch == "sm80" and "float8" in dst_dtype.__repr__():
-            pytest.skip("FP8 is not supported on sm80 (Ampere).")
+        if not common.supports_fp8(arch) and "float8" in dst_dtype.__repr__():
+            pytest.skip(f"FP8 needs sm89 or later, got {arch}.")
 
         device = "cuda:0"
         torch.manual_seed(0)

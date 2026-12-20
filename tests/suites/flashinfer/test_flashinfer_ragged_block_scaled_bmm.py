@@ -231,8 +231,8 @@ class Test_FlashInfer_RaggedBlockScaledBMM(common.PyTestCase):
         else:
             pytest.skip(f"Backend {backend} is not available")
 
-        if arch == "sm80" and "float8" in dtype.__repr__():
-            pytest.skip("FP8 is not supported on sm80 (Ampere).")
+        if not common.supports_fp8(arch) and "float8" in dtype.__repr__():
+            pytest.skip(f"FP8 needs sm89 or later, got {arch}.")
 
         use_aligned_segments = backend == "cutile"
 
