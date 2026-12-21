@@ -56,6 +56,7 @@ if is_backend_available("cutile"):
     from .experimental import mhc
     from .experimental import sparse_mla
     from .experimental import swa_attention
+    from .experimental.fused_adam import tile_fused_adam
     from .experimental.fused_linear_cross_entropy import fused_linear_cross_entropy
     from .experimental.mhc import mhc_apply_residual
     from .experimental.mhc import mhc_gemm_rms_scale
@@ -135,6 +136,7 @@ if is_backend_available("cutile"):
         "swa_attention",
         "tile_swa_attention",
         "tile_nvfp4_quantize",
+        "tile_fused_adam",
         "mamba2",
         "mamba2_chunk_forward",
         "mamba2_chunk_backward",

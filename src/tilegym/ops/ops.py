@@ -1382,6 +1382,62 @@ def nvfp4_quantize(
 
 
 # ============================================================================
+# Optimizers
+# ============================================================================
+
+
+@dispatch(
+    "fused_adam",
+)
+def fused_adam(
+    params: List[torch.Tensor],
+    grads: List[torch.Tensor],
+    exp_avg: torch.Tensor,
+    exp_avg_sq: torch.Tensor,
+    step: int,
+    lr: float,
+    beta1: float = 0.9,
+    beta2: float = 0.999,
+    eps: float = 1e-8,
+    weight_decay: float = 0.0,
+    adamw: bool = True,
+    **kwargs: Any,
+):
+    """
+    One fused multi-tensor Adam / AdamW step, updating params and optimizer state in place.
+
+    Matches torch.optim.Adam / AdamW with amsgrad=False and maximize=False:
+
+        g = g + weight_decay * p            (Adam, if weight_decay != 0)
+        p = p * (1 - lr * weight_decay)     (AdamW, if weight_decay != 0)
+        m = beta1 * m + (1 - beta1) * g
+        v = beta2 * v + (1 - beta2) * g * g
+        p = p - lr / (1 - beta1**step) * m / (sqrt(v) / sqrt(1 - beta2**step) + eps)
+
+    The optimizer state lives in two flat buffers created with
+    tilegym.ops.cutile.experimental.fused_adam.fused_adam_state(params, state_dtype); per-parameter
+    views of them are available from fused_adam_state_views.
+
+    Args:
+        params: List of parameter tensors (float32, bfloat16 or float16; one dtype; contiguous).
+        grads: List of gradients, each with its param's dtype and number of elements.
+        exp_avg: Flat first-moment buffer (params' dtype, or float32 for 16-bit params).
+        exp_avg_sq: Flat second-moment buffer, same dtype as exp_avg.
+        step: Number of this step (>= 1), shared by every tensor.
+        lr: Learning rate.
+        beta1, beta2: Moment decay rates.
+        eps: Term added to the denominator.
+        weight_decay: Weight decay coefficient.
+        adamw: True for decoupled weight decay (AdamW), False for L2 weight decay (Adam).
+        **kwargs: Additional backend-specific arguments (kernel config overrides).
+
+    Returns:
+        None. params, exp_avg and exp_avg_sq are updated in place.
+    """
+    raise NotImplementedError(f"fused_adam is not implemented for {get_current_backend()}")
+
+
+# ============================================================================
 # Mamba2 SSM chunk-scan kernels
 # ============================================================================
 
