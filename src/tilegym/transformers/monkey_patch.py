@@ -197,6 +197,55 @@ def apply_tilegym_kernel_to_qwen3_dense(
         ALL_ATTENTION_FUNCTIONS["sdpa"] = get_fmha_interface()
 
 
+def apply_tilegym_kernel_to_qwen3_moe(
+    rope: bool = True,
+    rms_norm: bool = True,
+    swiglu: bool = True,
+    attn: bool = True,
+    moe: bool = True,
+    model: PreTrainedModel = None,
+    use_cutile: bool = False,
+) -> None:
+    """
+    Apply TileGym kernels to replace original implementation in HuggingFace Qwen3 MoE models
+    (model_type "qwen3_moe", e.g. Qwen/Qwen3-30B-A3B).
+
+    Args:
+        rope (bool): Whether to apply TileGym's rotary position embedding. Default is True.
+        rms_norm (bool): Whether to apply TileGym's RMSNorm. Default is True.
+        swiglu (bool): Whether to apply TileGym's SwiGLU MLP to the dense layers selected by
+            `mlp_only_layers` / `decoder_sparse_step`. Qwen3-30B-A3B has none. Default is True.
+        attn (bool): Whether to apply TileGym's attention. Default is True.
+        moe (bool): Whether to apply TileGym's fused MoE. Default is True.
+        model (PreTrainedModel): The model instance to apply TileGym kernels to, if the model has already been
+        loaded. Default is None.
+        use_cutile (bool): Whether to apply using cutile. Default is False.
+    """
+    logger.info("--------------------------------")
+    logger.info("apply_tilegym_kernel_to_qwen3_moe")
+    logger.info("--------------------------------")
+    from transformers.models.qwen3_moe import modeling_qwen3_moe
+
+    if use_cutile:
+        set_backend("cutile")
+
+    if rope:
+        # Same full rotate-half RoPE layout as Qwen2 / Qwen3 dense
+        modeling_qwen3_moe.apply_rotary_pos_emb = get_apply_rope_func(model="qwen2")
+    if rms_norm:
+        modeling_qwen3_moe.Qwen3MoeRMSNorm = get_rms_norm_module()
+    if swiglu:
+        modeling_qwen3_moe.Qwen3MoeMLP = get_swiglu_module()
+    if attn:
+        from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
+
+        ALL_ATTENTION_FUNCTIONS["sdpa"] = get_fmha_interface()
+    if moe:
+        from tilegym.transformers.qwen3_moe.modeling_qwen3_moe import Qwen3MoeSparseMoeBlockTileGym
+
+        modeling_qwen3_moe.Qwen3MoeSparseMoeBlock = Qwen3MoeSparseMoeBlockTileGym
+
+
 def apply_tilegym_kernel_to_qwen3(
     rope: bool = True,
     rms_norm: bool = True,
@@ -724,6 +773,7 @@ MODEL_TYPE_TO_APPLY_TILEGYM_FN = {
     "mistral": apply_tilegym_kernel_to_mistral,
     "qwen2": apply_tilegym_kernel_to_qwen2,
     "qwen3": apply_tilegym_kernel_to_qwen3_dense,
+    "qwen3_moe": apply_tilegym_kernel_to_qwen3_moe,
     "qwen3_5": apply_tilegym_kernel_to_qwen3,
     "gemma3": apply_tilegym_kernel_to_gemma3,
     "phi3": apply_tilegym_kernel_to_phi3,
