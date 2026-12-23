@@ -132,15 +132,17 @@ jobs:
               f.write('\n'.join(deps))
           print('Auditing deps:\n' + '\n'.join(deps))
           EOF
-          # Temporary ignores for transformers==5.3.0; revisit when the transformers dependency is upgraded.
-          # The 2025 PYSEC ignores were dropped because those advisories no longer match this version.
+          # Recheck the four Transformers exceptions when upgrading the wheel's 5.3.0 pin.
+          # Remove CVE-2026-137940 once Pillow 13.1.0 is available on PyPI.
           # pip-audit exits non-zero when it finds vulnerabilities; check_pip_audit.py decides pass/fail.
           # A resolution error leaves no report, which also fails the check.
           rm -f pip-audit.json
           pip-audit -r audit-requirements.txt --format json --output pip-audit.json \
             --ignore-vuln PYSEC-2026-2290 \
             --ignore-vuln CVE-2026-9856 \
-            --ignore-vuln CVE-2026-80047 || true
+            --ignore-vuln CVE-2026-80047 \
+            --ignore-vuln CVE-2026-145808 \
+            --ignore-vuln CVE-2026-137940 || true
           python .github/scripts/check_pip_audit.py pip-audit.json
 
       - name: Test import
