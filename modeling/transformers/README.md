@@ -90,6 +90,12 @@ Use one consolidated script for model presets:
 ./scripts/benchmark_hf_model.sh --model-key phi3
 ```
 
+The `qwen3_moe` preset keeps Hugging Face attention, because TileGym attention does not apply `attention_mask` and padded batches would attend to padding tokens. To use TileGym attention with unpadded inputs, opt in:
+
+```bash
+./scripts/benchmark_hf_model.sh --model-key qwen3_moe --use-attn
+```
+
 Useful overrides:
 
 ```bash

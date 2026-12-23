@@ -201,7 +201,7 @@ def apply_tilegym_kernel_to_qwen3_moe(
     rope: bool = True,
     rms_norm: bool = True,
     swiglu: bool = True,
-    attn: bool = True,
+    attn: bool = False,
     moe: bool = True,
     model: PreTrainedModel = None,
     use_cutile: bool = False,
@@ -215,7 +215,8 @@ def apply_tilegym_kernel_to_qwen3_moe(
         rms_norm (bool): Whether to apply TileGym's RMSNorm. Default is True.
         swiglu (bool): Whether to apply TileGym's SwiGLU MLP to the dense layers selected by
             `mlp_only_layers` / `decoder_sparse_step`. Qwen3-30B-A3B has none. Default is True.
-        attn (bool): Whether to apply TileGym's attention. Default is True.
+        attn (bool): Whether to apply TileGym's attention. Default is False, because it does not apply
+            `attention_mask` (#191). Only enable it for unpadded inference.
         moe (bool): Whether to apply TileGym's fused MoE. Default is True.
         model (PreTrainedModel): The model instance to apply TileGym kernels to, if the model has already been
         loaded. Default is None.

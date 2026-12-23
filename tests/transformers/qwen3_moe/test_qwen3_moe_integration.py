@@ -93,6 +93,44 @@ def test_moe_wiring_matches_hf(monkeypatch, norm_topk_prob, num_experts, top_k):
         torch.testing.assert_close(a, e, atol=1e-5, rtol=1e-5)
 
 
+def test_attention_is_opt_in():
+    stock_sdpa = ALL_ATTENTION_FUNCTIONS["sdpa"]
+    apply_tilegym_kernel_to_qwen3_moe(use_cutile=True)
+    assert ALL_ATTENTION_FUNCTIONS["sdpa"] is stock_sdpa
+    apply_tilegym_kernel_to_qwen3_moe(attn=True, use_cutile=True)
+    assert ALL_ATTENTION_FUNCTIONS["sdpa"] is not stock_sdpa
+
+
+def _padded_logits(model, device="cpu", prefill=48, decode=4):
+    """Left-padded batch of two prompts, prefill then cached decode. Returns logits of real tokens only."""
+    generator = torch.Generator().manual_seed(1)
+    ids = torch.randint(0, 1000, (2, prefill + decode), generator=generator).to(device)
+    mask = torch.ones_like(ids)
+    mask[0, : prefill // 2] = 0  # first prompt is half as long
+    position_ids = (mask.cumsum(-1) - 1).clamp_min(0)
+    with torch.no_grad():
+        out = model(ids[:, :prefill], attention_mask=mask[:, :prefill], position_ids=position_ids[:, :prefill])
+        logits = [out.logits]
+        for t in range(prefill, prefill + decode):
+            out = model(
+                ids[:, t : t + 1],
+                attention_mask=mask[:, : t + 1],
+                position_ids=position_ids[:, t : t + 1],
+                past_key_values=out.past_key_values,
+            )
+            logits.append(out.logits)
+    return torch.cat(logits, dim=1)[mask.bool()].float()
+
+
+def test_padded_batch_matches_hf(monkeypatch):
+    """The default patch must respect attention_mask (#191)."""
+    monkeypatch.setattr(tilegym_qwen3_moe, "fused_moe", _fused_moe_reference)
+    stock = _stock_model(_config())
+    expected = _padded_logits(stock)
+    actual = _padded_logits(_patched_copy(stock, rope=False, rms_norm=False, swiglu=False))
+    torch.testing.assert_close(actual, expected, atol=1e-5, rtol=1e-5)
+
+
 def test_patch_replaces_every_component():
     stock = _stock_model(_config())
     patched = _patched_copy(stock)
@@ -168,7 +206,7 @@ def test_qwen3_30b_expert_dimensions_cuda():
 
 @requires_cuda
 def test_prefill_and_decode_logits_match_hf_cuda():
-    """Every kernel patched. Both bf16 models are scored against stock HF in fp32."""
+    """Every kernel patched, including opt-in attention. Both bf16 models are scored against stock HF in fp32."""
     config, prefill = _config(), 60
     config._attn_implementation = "sdpa"
     ids = torch.randint(0, 1000, (1, 64), device="cuda")
@@ -185,6 +223,17 @@ def test_prefill_and_decode_logits_match_hf_cuda():
     stock = _stock_model(config, device="cuda")
     truth = run(stock)
     hf_error = (run(stock.to(torch.bfloat16)) - truth).norm() / truth.norm()
-    patched = _patched_copy(stock, torch.bfloat16, "cuda")
+    patched = _patched_copy(stock, torch.bfloat16, "cuda", attn=True)
     tilegym_error = (run(patched) - truth).norm() / truth.norm()
+    assert tilegym_error < 2 * hf_error + 1e-3, f"TileGym {tilegym_error.item():.2e}, HF bf16 {hf_error.item():.2e}"
+
+
+@requires_cuda
+def test_padded_batch_matches_hf_cuda():
+    """Default configuration with the real kernels on a left-padded batch (#191)."""
+    stock = _stock_model(_config(), device="cuda")
+    truth = _padded_logits(stock, "cuda")
+    hf_error = (_padded_logits(stock.to(torch.bfloat16), "cuda") - truth).norm() / truth.norm()
+    patched = _patched_copy(stock, torch.bfloat16, "cuda")
+    tilegym_error = (_padded_logits(patched, "cuda") - truth).norm() / truth.norm()
     assert tilegym_error < 2 * hf_error + 1e-3, f"TileGym {tilegym_error.item():.2e}, HF bf16 {hf_error.item():.2e}"

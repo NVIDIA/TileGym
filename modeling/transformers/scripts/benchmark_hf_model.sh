@@ -16,6 +16,8 @@ INPUT_FILE=""
 OUTPUT_LENGTH=""
 BATCH_SIZE=""
 SUMMARY_FILE=""
+USE_ATTN=""
+DEFAULT_USE_ATTN=1
 LOG_DIR="${LOG_DIR:-/logs}"
 
 usage() {
@@ -31,6 +33,8 @@ Options:
   --batch-size N          Override batch size
   --summary-file PATH     Override summary file
   --log-dir PATH          Profiler and nsys log directory
+  --use-attn              Use TileGym attention. Already the default for every key except qwen3_moe;
+                          it ignores attention_mask, so only use it with unpadded inputs
   --skip-baseline         Do not run PyTorch baseline
   --skip-cutile           Do not run TileGym cuTile benchmark
   --skip-coverage         Do not run nsys kernel coverage
@@ -47,6 +51,7 @@ while [ "$#" -gt 0 ]; do
         --batch-size) BATCH_SIZE="$2"; shift 2 ;;
         --summary-file) SUMMARY_FILE="$2"; shift 2 ;;
         --log-dir) LOG_DIR="$2"; shift 2 ;;
+        --use-attn) USE_ATTN=1; shift ;;
         --skip-baseline) RUN_BASELINE=0; shift ;;
         --skip-cutile) RUN_CUTILE=0; shift ;;
         --skip-coverage) RUN_COVERAGE=0; shift ;;
@@ -103,6 +108,7 @@ case "${MODEL_KEY}" in
         DEFAULT_OUTPUT_LENGTH=50
         DEFAULT_BATCH_SIZE=1
         DEFAULT_SUMMARY_FILE="qwen3_moe_benchmark_summary.txt"
+        DEFAULT_USE_ATTN=0
         TITLE="Qwen3-30B-A3B"
         if [ "${LOG_DIR}" = "/logs" ]; then
             LOG_DIR="${TMPDIR:-/tmp}/tilegym_bench"
@@ -198,6 +204,10 @@ INPUT_FILE="${INPUT_FILE:-${DEFAULT_INPUT_FILE}}"
 OUTPUT_LENGTH="${OUTPUT_LENGTH:-${DEFAULT_OUTPUT_LENGTH}}"
 BATCH_SIZE="${BATCH_SIZE:-${DEFAULT_BATCH_SIZE}}"
 SUMMARY_FILE="${SUMMARY_FILE:-${DEFAULT_SUMMARY_FILE}}"
+ATTN_ARGS=()
+if [ "${USE_ATTN:-${DEFAULT_USE_ATTN}}" -eq 1 ]; then
+    ATTN_ARGS=(--use_attn)
+fi
 
 mkdir -p "${LOG_DIR}"
 if [ "$(dirname "${SUMMARY_FILE}")" != "." ]; then
@@ -219,6 +229,7 @@ echo "Model: ${MODEL_ID}"
 echo "Input: ${INPUT_FILE}"
 echo "Output length: ${OUTPUT_LENGTH} tokens"
 echo "Batch size: ${BATCH_SIZE}"
+echo "TileGym attention: ${ATTN_ARGS[*]:-off}"
 echo "Log dir: ${LOG_DIR}"
 echo ""
 
@@ -241,7 +252,7 @@ if [ "${RUN_CUTILE}" -eq 1 ]; then
         --model_id "${MODEL_ID}" \
         --use_tilegym \
         --use_cutile \
-        --use_attn \
+        "${ATTN_ARGS[@]}" \
         --profile \
         --log_dir "${LOG_DIR}" \
         --sentence_file "${INPUT_FILE}" \
@@ -270,7 +281,7 @@ if [ "${RUN_COVERAGE}" -eq 1 ]; then
         --model_id "${MODEL_ID}" \
         --use_tilegym \
         --use_cutile \
-        --use_attn \
+        "${ATTN_ARGS[@]}" \
         --report_kernel_coverage \
         --log_dir "${LOG_DIR}" \
         --sentence_file "${INPUT_FILE}" \
