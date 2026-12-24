@@ -8,6 +8,7 @@ from types import SimpleNamespace
 import cuda.tile as ct
 import torch
 from cuda.tile.tune import exhaustive_search
+from torch.autograd.function import once_differentiable
 
 from tilegym.backend import register_impl
 
@@ -296,22 +297,7 @@ def _persistent_bmm_autotune_base(stream, a, b, output, batch_size, M, N, K, tra
     return output
 
 
-@register_impl("bmm", backend="cutile")
-def bmm(a, b, transpose_a=False, transpose_b=False, static_persistent=True, **kwargs):
-    """
-    Batch Matrix Multiplication using CuTile
-
-    Args:
-        a: Input tensor A with shape (Q, M, K) where Q is the batch size
-        b: Input tensor B with shape (Q, K, N) where Q is the batch size
-        transpose_a: Whether to transpose A
-        transpose_b: Whether to transpose B
-        static_persistent: Whether to use static persistent schedule
-        **kwargs: Additional arguments, including kernel_configs if needed (TILE_M, TILE_N, TILE_K, GROUP_SIZE_M, num_ctas)
-
-    Returns:
-        Output tensor C with shape (Q, M, N) where Q is the batch size
-    """
+def _bmm_fwd(a, b, transpose_a, transpose_b, static_persistent, kernel_configs=None):
     if transpose_a:
         Q_A, K_A, M = a.shape
     else:
@@ -325,7 +311,6 @@ def bmm(a, b, transpose_a=False, transpose_b=False, static_persistent=True, **kw
 
     # Create output tensor
     output = torch.empty((Q_A, M, N), device=a.device, dtype=a.dtype)
-    kernel_configs = kwargs.get("kernel_configs", None)
 
     if static_persistent:
         _persistent_bmm_autotune_base(
@@ -359,4 +344,79 @@ def bmm(a, b, transpose_a=False, transpose_b=False, static_persistent=True, **kw
     return output
 
 
+def _stored_layout(t):
+    # Returns (s, transposed) with t == s.transpose(1, 2) when transposed. A gradient that
+    # arrives as a transposed view is then passed to the kernel through its transpose flag.
+    if t.is_contiguous():
+        return t, False
+    if t.transpose(1, 2).is_contiguous():
+        return t.transpose(1, 2), True
+    return t.contiguous(), False
+
+
+class _BMMFunction(torch.autograd.Function):
+    # C[q] = op(A[q]) @ op(B[q]), with the same gradient formulas as matmul, per batch:
+    #   dop(A) = dC @ op(B).T   and   dop(B) = op(A).T @ dC
+    # The backward always uses the static persistent kernel, since the non-persistent
+    # kernel does not take transposed operands.
+    # The backward is not differentiable itself (first-order gradients only), so
+    # once_differentiable makes double backward raise instead of returning wrong values.
+
+    @staticmethod
+    def forward(ctx, a, b, transpose_a, transpose_b, static_persistent, kernel_configs):
+        ctx.save_for_backward(a, b)
+        ctx.transpose_a = transpose_a
+        ctx.transpose_b = transpose_b
+        return _bmm_fwd(a, b, transpose_a, transpose_b, static_persistent, kernel_configs)
+
+    @staticmethod
+    @once_differentiable
+    def backward(ctx, dc):
+        a, b = ctx.saved_tensors
+        transpose_a = ctx.transpose_a
+        transpose_b = ctx.transpose_b
+        # dC == g.T (per batch) when g_t
+        g, g_t = _stored_layout(dc)
+        da = None
+        db = None
+        if ctx.needs_input_grad[0]:
+            if transpose_a:
+                # A is stored as (Q, K, M): dA = op(B) @ dC.T
+                da = _bmm_fwd(b, g, transpose_b, not g_t, True)
+            else:
+                # dA = dC @ op(B).T
+                da = _bmm_fwd(g, b, g_t, not transpose_b, True)
+        if ctx.needs_input_grad[1]:
+            if transpose_b:
+                # B is stored as (Q, N, K): dB = dC.T @ op(A)
+                db = _bmm_fwd(g, a, not g_t, transpose_a, True)
+            else:
+                # dB = op(A).T @ dC
+                db = _bmm_fwd(a, g, not transpose_a, g_t, True)
+        return da, db, None, None, None, None
+
+
 # Backend registration
+@register_impl("bmm", backend="cutile")
+def bmm(a, b, transpose_a=False, transpose_b=False, static_persistent=True, **kwargs):
+    """
+    Batch Matrix Multiplication using CuTile
+
+    Args:
+        a: Input tensor A with shape (Q, M, K) where Q is the batch size
+        b: Input tensor B with shape (Q, K, N) where Q is the batch size
+        transpose_a: Whether to transpose A
+        transpose_b: Whether to transpose B
+        static_persistent: Whether to use static persistent schedule
+        **kwargs: Additional arguments, including kernel_configs if needed (TILE_M, TILE_N, TILE_K, GROUP_SIZE_M, num_ctas)
+
+    Returns:
+        Output tensor C with shape (Q, M, N) where Q is the batch size
+    """
+    transpose_a = bool(transpose_a)
+    transpose_b = bool(transpose_b)
+    kernel_configs = kwargs.get("kernel_configs", None)
+
+    if torch.is_grad_enabled() and (a.requires_grad or b.requires_grad):
+        return _BMMFunction.apply(a, b, transpose_a, transpose_b, static_persistent, kernel_configs)
+    return _bmm_fwd(a, b, transpose_a, transpose_b, static_persistent, kernel_configs)
