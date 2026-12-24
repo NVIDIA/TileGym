@@ -212,6 +212,19 @@ class _MlaDecodingSplitKvFunction(torch.autograd.Function):
             tile_h, kv_len_per_split = plan_split_kv(
                 NUM_HEADS, S_kv, B, TILE_N, NUM_SMS, CC_MAJOR, force_tile_h=override_tile_h
             )
+            # GB200 measurements for 16-head, 512+64 MLA at B=32/64 and
+            # Sk=16K/32K: shorter splits improve latency by 27-31%. Keep
+            # explicit split/head-tile overrides and other layouts unchanged.
+            if (
+                CC_MAJOR == 10
+                and B >= 32
+                and NUM_HEADS == 16
+                and TILE_D == 512
+                and TILE_KPE == 64
+                and S_kv >= 16384
+                and override_tile_h is None
+            ):
+                kv_len_per_split = min(kv_len_per_split, 2048)
         else:
             tile_h = select_tile_h(
                 NUM_HEADS,
