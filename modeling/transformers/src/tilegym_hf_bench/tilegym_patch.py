@@ -2,6 +2,8 @@
 #
 # SPDX-License-Identifier: MIT
 
+import re
+
 from tilegym.transformers import apply_tilegym_kernel_to_deepseek_v2
 from tilegym.transformers import apply_tilegym_kernel_to_gemma3
 from tilegym.transformers import apply_tilegym_kernel_to_gpt_oss
@@ -14,6 +16,7 @@ from tilegym.transformers import apply_tilegym_kernel_to_phi3
 from tilegym.transformers import apply_tilegym_kernel_to_qwen2
 from tilegym.transformers import apply_tilegym_kernel_to_qwen3
 from tilegym.transformers import apply_tilegym_kernel_to_qwen3_dense
+from tilegym.transformers import apply_tilegym_kernel_to_qwen3_moe
 
 
 def apply_tilegym_patch(model_id, use_attn=False, use_cutile=False):
@@ -40,6 +43,13 @@ def apply_tilegym_patch(model_id, use_attn=False, use_cutile=False):
             decode_gemv=use_cutile,
             group_gemm=use_cutile,
             use_cutile=use_cutile,
+        )
+    elif re.search(r"qwen3[-_]moe|qwen3-(coder-)?\d+b-a\d+b", model_name):
+        # Qwen3 MoE (model_type "qwen3_moe", e.g. Qwen/Qwen3-30B-A3B, Qwen/Qwen3-Coder-30B-A3B-Instruct).
+        # Must come before the Qwen3 dense branch. Qwen3-Next / -VL / -Omni are different
+        # architectures and deliberately do not match.
+        apply_tilegym_kernel_to_qwen3_moe(
+            rope=True, rms_norm=True, swiglu=True, attn=use_attn, moe=True, use_cutile=use_cutile
         )
     elif "qwen3" in model_name:
         # Qwen3 dense (model_type "qwen3", e.g. Qwen/Qwen3-8B). Must come after the
