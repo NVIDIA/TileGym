@@ -2,6 +2,7 @@
 #
 # SPDX-License-Identifier: MIT
 
+from itertools import product
 from types import SimpleNamespace
 from typing import Optional
 
@@ -38,27 +39,26 @@ def _gemm_calculate_pid_ct(pid, M, N, BLOCK_M, BLOCK_N, GROUP_SIZE_M):
 
 
 # Autotuning
-def _w8a8_autotune_configs(block_n_quant, block_k_quant):
-    """Yield autotune configurations for the W8A8 FP8 matmul kernel.
+def _w8a8_autotune_configs(block_n_quant, block_k_quant, device):
+    """Keep N and K tiles equal to the quantization blocks for correct scale indexing.
 
-    BLOCK_SIZE_N and BLOCK_SIZE_K must equal the quantization block sizes for
-    correct scale indexing, so only BLOCK_SIZE_M, occupancy, swap_ab, and
-    use_tma are searched.
+    The first candidate is also used when autotuning is disabled.
     """
-    for block_m in [16, 32, 64, 128]:
-        for occupancy in [1, 2, 4]:
-            for swap_ab in [True, False]:
-                for use_tma in [False, True]:
-                    yield SimpleNamespace(
-                        BLOCK_SIZE_M=block_m,
-                        BLOCK_SIZE_N=block_n_quant,
-                        BLOCK_SIZE_K=block_k_quant,
-                        GROUP_SIZE_M=16,
-                        num_ctas=1,
-                        occupancy=occupancy,
-                        swap_ab=swap_ab,
-                        use_tma=use_tma,
-                    )
+    candidates = list(product((16, 32, 64, 128), (1, 2, 4), (True, False), (False, True)))
+    if block_n_quant == block_k_quant == 32 and torch.cuda.get_device_capability(device) == (9, 0):
+        candidates.extend([(256, 2, False, True), (128, 3, False, True)])
+
+    for block_m, occupancy, swap_ab, use_tma in candidates:
+        yield SimpleNamespace(
+            BLOCK_SIZE_M=block_m,
+            BLOCK_SIZE_N=block_n_quant,
+            BLOCK_SIZE_K=block_k_quant,
+            GROUP_SIZE_M=16,
+            num_ctas=1,
+            occupancy=occupancy,
+            swap_ab=swap_ab,
+            use_tma=use_tma,
+        )
 
 
 def _w8a8_early_config_prune(configs, M):
@@ -240,15 +240,6 @@ def _cutile_autotune_w8a8(
     use_tma: Optional[bool],
 ):
     """Launch W8A8 FP8 matmul kernel with exhaustive_search autotuning."""
-    configs = _w8a8_filter_use_tma(
-        _w8a8_early_config_prune(
-            list(_w8a8_autotune_configs(block_n, block_k)),
-            M,
-        ),
-        use_tma,
-    )
-    if is_autotune_disabled():
-        configs = configs[:1]
 
     def grid_fn(cfg):
         grid_m = (M + cfg.BLOCK_SIZE_M - 1) // cfg.BLOCK_SIZE_M
@@ -291,6 +282,33 @@ def _cutile_autotune_w8a8(
 
     cache_key = (M, N, K, block_n, block_k, output_dtype_int, use_tma, A.dtype, str(A.device))
     if cache_key not in _w8a8_tune_cache:
+        configs = list(_w8a8_autotune_configs(block_n, block_k, A.device))
+        configs = _w8a8_early_config_prune(configs, M)
+        configs = _w8a8_filter_use_tma(configs, use_tma)
+        if is_autotune_disabled():
+            configs = configs[:1]
+        elif (
+            (M, N, K) == (4096, 24576, 1536)
+            and block_n == block_k == 128
+            and use_tma is not False
+            and A.dtype == torch.float8_e4m3fn
+            and C.dtype == torch.bfloat16
+            and torch.cuda.get_device_capability(A.device) == (10, 0)
+        ):
+            # Allow a single row of M tiles per group for this wide output.
+            configs.append(
+                SimpleNamespace(
+                    BLOCK_SIZE_M=128,
+                    BLOCK_SIZE_N=block_n,
+                    BLOCK_SIZE_K=block_k,
+                    GROUP_SIZE_M=1,
+                    num_ctas=1,
+                    occupancy=1,
+                    swap_ab=False,
+                    use_tma=True,
+                )
+            )
+
         result = exhaustive_search(
             configs,
             stream,
@@ -410,7 +428,7 @@ def w8a8_block_fp8_matmul(
             ),
         )
     else:
-        # Autotune over BLOCK_SIZE_M, occupancy, swap_ab, and use_tma.
+        # Autotune the tile, grouping and launch settings.
         _cutile_autotune_w8a8(
             torch.cuda.current_stream(),
             kernel,
