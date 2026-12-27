@@ -69,7 +69,7 @@ their own namespace (`tilegym.suites.*`) and are tracked in §1.3 instead.
 | Loss Functions | Cross Entropy | 📅 Planned | 📅 Planned |
 | Loss Functions | Fused Linear Cross Entropy | 🧪 Experimental | N/A |
 | Embedding | BERT Embeddings | 🚧 WIP (Internal) | N/A |
-| Optimizer | Fused Adam | 📅 Planned | N/A |
+| Optimizer | Fused Adam | 🧪 Experimental | N/A |
 
 The table above tracks cuTile operators. Triton implementations are also available for: `attention_variant`, `dropout`, `layer_norm_legacy`, `rms_norm`, `rope`.
 
