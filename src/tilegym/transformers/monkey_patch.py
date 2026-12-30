@@ -161,6 +161,7 @@ def apply_tilegym_kernel_to_qwen3_dense(
     rms_norm: bool = True,
     swiglu: bool = True,
     attn: bool = True,
+    fused_qk_norm_rope: bool = True,
     model: PreTrainedModel = None,
     use_cutile: bool = False,
 ) -> None:
@@ -172,6 +173,9 @@ def apply_tilegym_kernel_to_qwen3_dense(
         rms_norm (bool): Whether to apply TileGym's RMSNorm. Default is True.
         swiglu (bool): Whether to apply TileGym's SwiGLU MLP. Default is True.
         attn (bool): Whether to apply TileGym's attention. Default is True.
+        fused_qk_norm_rope (bool): With ``use_cutile``, whether to patch ``Qwen3Attention.forward`` so that
+        q_norm, k_norm and RoPE run as one fused cuTile kernel. When active it takes precedence over the
+        ``rope`` flag and over the ``rms_norm`` swap for q_norm / k_norm inside attention. Default is True.
         model (PreTrainedModel): The model instance to apply TileGym kernels to, if the model has already been
         loaded. Default is None.
         use_cutile (bool): Whether to apply using cutile. Default is False.
@@ -195,6 +199,12 @@ def apply_tilegym_kernel_to_qwen3_dense(
         from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
 
         ALL_ATTENTION_FUNCTIONS["sdpa"] = get_fmha_interface()
+
+    if use_cutile and fused_qk_norm_rope:
+        from tilegym.transformers.qwen3.modeling_qwen3 import _attention_forward_tilegym
+
+        modeling_qwen3.Qwen3Attention.forward = _attention_forward_tilegym
+        logger.info("Patched Qwen3Attention.forward with fused Q/K RMSNorm + RoPE")
 
 
 def apply_tilegym_kernel_to_qwen3_moe(
