@@ -40,6 +40,7 @@ prefixes:
   - "_dual_rms_norm_kernel"
   - "_olmoe_residual_add_rms_norm_kernel"
   - "_olmoe_dual_rms_norm_kernel"
+  - "_fused_qk_norm_rope_kernel"
   - "splitk_reduce_kernel"
   - "static_persistent_matmul_kernel"
   - "group_gemm"

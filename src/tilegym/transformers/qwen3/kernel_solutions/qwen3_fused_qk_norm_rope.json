@@ -1,0 +1,25 @@
+{
+  "author": "nayanp38",
+  "definition": "qwen3_fused_qk_norm_rope",
+  "description": "cuTile fused in-place per-head Q/K RMSNorm + RoPE for Qwen3 dense attention.",
+  "name": "qwen3_fused_qk_norm_rope_cutile",
+  "sources": {
+    "path": [
+      "src/tilegym/transformers/qwen3/kernels/fused_qk_norm_rope.py"
+    ]
+  },
+  "spec": {
+    "dependencies": [
+      "torch",
+      "cuda-tile"
+    ],
+    "destination_passing_style": false,
+    "entry_point": "src/tilegym/transformers/qwen3/kernels/fused_qk_norm_rope.py::fused_qk_norm_rope_cutile",
+    "language": "cuda-tile",
+    "target_hardware": [
+      "SM86",
+      "SM100",
+      "SM120"
+    ]
+  }
+}

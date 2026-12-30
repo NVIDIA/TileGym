@@ -1,0 +1,109 @@
+{
+  "axes": {
+    "B": {
+      "description": "Batch size.",
+      "type": "var"
+    },
+    "D": {
+      "description": "Head dimension (even); RoPE rotates the full head.",
+      "type": "var"
+    },
+    "HK": {
+      "description": "Number of key/value heads.",
+      "type": "var"
+    },
+    "HQ": {
+      "description": "Number of query heads.",
+      "type": "var"
+    },
+    "S": {
+      "description": "Sequence length (1 on the decode path).",
+      "type": "var"
+    }
+  },
+  "description": "Qwen3 fused in-place per-head RMSNorm (q_norm / k_norm) and rotary position embedding for projected query and key tensors.",
+  "inputs": {
+    "q": {
+      "dtype": "bfloat16",
+      "inplace_output": true,
+      "shape": [
+        "B",
+        "HQ",
+        "S",
+        "D"
+      ]
+    },
+    "k": {
+      "dtype": "bfloat16",
+      "inplace_output": true,
+      "shape": [
+        "B",
+        "HK",
+        "S",
+        "D"
+      ]
+    },
+    "q_weight": {
+      "dtype": "bfloat16",
+      "shape": [
+        "D"
+      ]
+    },
+    "k_weight": {
+      "dtype": "bfloat16",
+      "shape": [
+        "D"
+      ]
+    },
+    "cos": {
+      "dtype": "bfloat16",
+      "shape": [
+        "B",
+        "S",
+        "D"
+      ]
+    },
+    "sin": {
+      "dtype": "bfloat16",
+      "shape": [
+        "B",
+        "S",
+        "D"
+      ]
+    },
+    "eps": {
+      "dtype": "float32",
+      "shape": null
+    }
+  },
+  "name": "qwen3_fused_qk_norm_rope",
+  "op_type": "fused_qk_rmsnorm_rope",
+  "outputs": {
+    "q_out": {
+      "dtype": "bfloat16",
+      "shape": [
+        "B",
+        "HQ",
+        "S",
+        "D"
+      ]
+    },
+    "k_out": {
+      "dtype": "bfloat16",
+      "shape": [
+        "B",
+        "HK",
+        "S",
+        "D"
+      ]
+    }
+  },
+  "reference": "# Source: https://github.com/huggingface/transformers/blob/c4c4605f961877852b89b97478536bb3a26b6fd1/src/transformers/models/qwen3/modeling_qwen3.py#L244-L249\n# Source: https://github.com/huggingface/transformers/blob/c4c4605f961877852b89b97478536bb3a26b6fd1/src/transformers/models/qwen3/modeling_qwen3.py#L58-L63\n# Source: https://github.com/huggingface/transformers/blob/c4c4605f961877852b89b97478536bb3a26b6fd1/src/transformers/models/qwen3/modeling_qwen3.py#L132-L162\nimport torch\n\ndef run(q, k, q_weight, k_weight, cos, sin, eps):\n    cos_f = cos.to(torch.float32).unsqueeze(1)\n    sin_f = sin.to(torch.float32).unsqueeze(1)\n    for x, weight in ((q, q_weight), (k, k_weight)):\n        xf = x.to(torch.float32)\n        xf = xf * torch.rsqrt((xf * xf).mean(-1, keepdim=True) + eps) * weight.to(torch.float32)\n        x1, x2 = xf.chunk(2, dim=-1)\n        out = xf * cos_f + torch.cat((-x2, x1), dim=-1) * sin_f\n        x.copy_(out.to(x.dtype))\n    return q, k",
+  "tags": [
+    "model:qwen3",
+    "stage:prefill",
+    "stage:decode",
+    "status:verified",
+    "fused"
+  ]
+}
