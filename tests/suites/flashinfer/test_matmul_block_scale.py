@@ -17,6 +17,8 @@ from tilegym.suites import flashinfer
 _backends = ["cutile"]
 _perf_backends = _backends
 
+_BS_MATMUL_CAPABILITIES = [(10, 0), (10, 3), (10, 7), (12, 0), (12, 1)]
+
 
 @dataclass(repr=False)
 class BlockScaleConfig:
@@ -124,7 +126,7 @@ class Test_FlashInfer_BlockScaledMatmul(common.PyTestCase):
         return a, b, a_scale, b_scale, config_dict, ref_out
 
     @pytest.mark.skipif(
-        torch.cuda.get_device_capability() not in [(10, 0), (10, 3), (10, 7), (12, 0), (12, 1)],
+        torch.cuda.get_device_capability() not in _BS_MATMUL_CAPABILITIES,
         reason="bs_matmul is only supported on sm100, sm103, sm107, sm120, sm121 now",
     )
     @pytest.mark.parametrize(
@@ -197,7 +199,7 @@ class Test_FlashInfer_BlockScaledMatmul(common.PyTestCase):
             torch.testing.assert_close(ref_c, c.to(torch.float32), atol=1e-2, rtol=1e-2)
 
     @pytest.mark.skipif(
-        torch.cuda.get_device_capability() not in [(10, 0), (10, 3), (10, 7), (12, 0), (12, 1)],
+        torch.cuda.get_device_capability() not in _BS_MATMUL_CAPABILITIES,
         reason="bs_matmul is only supported on sm100, sm103, sm107, sm120, sm121 now",
     )
     @pytest.mark.parametrize(
